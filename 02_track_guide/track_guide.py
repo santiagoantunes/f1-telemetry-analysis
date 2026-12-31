@@ -211,7 +211,8 @@ def plot_gear_map(tel, circuit_info, title, save_path=None):
     finish(fig, save_path)
 
 
-def plot_driving_guide(tel, circuit_info, corner_table, corners, title, save_path=None):
+def plot_driving_guide(tel, circuit_info, corner_table, corners, title, save_path=None,
+                       legend=None):
     segments, angle = track_segments(tel, circuit_info)
     brake = tel['Brake'].to_numpy().astype(bool)
     thr = tel['Throttle'].to_numpy()
@@ -234,7 +235,7 @@ def plot_driving_guide(tel, circuit_info, corner_table, corners, title, save_pat
                        Patch(color=colors[1], label='Lift'),
                        Patch(color=colors[2], label='Braking'),
                        Patch(color=colors[3], label='Building throttle (exit)')],
-              loc='lower right')
+              **(legend or {'loc': 'lower right'}))
     labels = [label_corner(ax, c, angle,
                            f"{row['Corner']}\nGear {row['Gear']} · {row['Min speed']} km/h", 700)
               for (_, c), (_, row) in zip(corners.iterrows(), corner_table.iterrows())
