@@ -4,3 +4,4 @@ numpy==2.6.0
 matplotlib==3.11.2
 python-dotenv==1.2.5
 ipykernel==7.4.0
+adjustText

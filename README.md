@@ -1,17 +1,17 @@
-# Antonelli vs Russell: 2026 Miami GP Qualifying Telemetry
+# F1 Telemetry Analysis
 
-A lap comparison of the two Mercedes drivers' fastest qualifying laps at the 2026 Miami Grand Prix, built with Python and [FastF1](https://docs.fastf1.dev).
+Formula 1 telemetry projects built with Python and [FastF1](https://docs.fastf1.dev), using real 2026 session data.
 
-**Question:** Antonelli took pole by 0.399 s over his teammate Russell. They drive the same car, so where did that time come from?
+| # | Project | What it does |
+|---|---|---|
+| 01 | [Lap Comparison](01_lap_comparison/lap_comparison.ipynb) | Where did Antonelli find 0.399 s over his teammate Russell at the 2026 Miami GP? |
+| 02 | [Track Guide](02_track_guide/) | A reusable tool that builds a driving guide for any track, driver and session |
 
-## Approach
+---
 
-1. Loaded 2026 Miami qualifying data with FastF1 and picked each driver's fastest lap.
-2. Compared speed, throttle, brake and gear against distance, with all 19 corners labeled.
-3. Built a time-gap (delta) plot across the lap, with sector boundaries calculated from the official sector times.
-4. Checked the delta plot against the official sector times to confirm it was accurate.
+## 01: Lap Comparison: Antonelli vs Russell (2026 Miami GP Qualifying)
 
-## Results
+**Question:** Antonelli took pole by 0.399 s over Russell. They drive the same car, so where did that time come from?
 
 | Sector | ANT | RUS | ANT faster by |
 |---|---|---|---|
@@ -20,42 +20,68 @@ A lap comparison of the two Mercedes drivers' fastest qualifying laps at the 202
 | S3 | 24.624 | 24.661 | 0.037 s |
 | **Lap** | **1:27.798** | **1:28.197** | **0.399 s** |
 
-### Speed trace
-![Speed trace](images/speed_trace.png)
+![Time gap](01_lap_comparison/images/time_gap.png)
 
-### Speed, throttle, brake and gear
-![Telemetry comparison](images/ANT_vs_RUS.png)
+**Findings**
 
-### Time gap across the lap
-Rising line = Antonelli gaining, falling line = Russell gaining.
+1. **Antonelli built most of his advantage in Sector 1**, carrying more speed through the fast T4–T6 section and a higher minimum speed at T8.
+2. **Russell was faster at the end of the T10–T11 straight.** Both were at 100% throttle, but Antonelli's speed dropped earlier (about 5 km/h slower at 2,700–2,900 m), which is consistent with an earlier energy-deployment limit under the 2026 rules. Slipstream or drag differences can't be ruled out.
+3. **Different technique in the slowest corners.** At T16 and T17, Russell used 1st gear while Antonelli held 2nd and braked about 40 m earlier at T17. The net effect was small (S3: 0.037 s).
+4. **Data alignment matters.** Merged car and position telemetry brought the time-gap plot within about 0.02–0.03 s of the official sector times, vs about 0.07 s with car data only. Remaining spikes in braking zones are treated as artifacts.
 
-![Time gap](images/time_gap.png)
+More charts: [speed trace](01_lap_comparison/images/speed_trace.png) · [speed, throttle, brake and gear](01_lap_comparison/images/ANT_vs_RUS.png)
 
-## Findings
+---
 
-**1. Antonelli built most of his advantage in Sector 1.**
-0.234 s of the 0.399 s gap came in S1. The speed trace shows him carrying more speed through the fast T4–T6 section and a higher minimum speed at T8.
+## 02: Track Guide
 
-**2. Russell was faster at the end of the T10–T11 straight.**
-Both drivers held 100% throttle from T10 to T11, but Antonelli's speed began dropping earlier, about 5 km/h slower than Russell at 2,700 m and 2,900 m. With identical throttle, this points to energy deployment (2026 cars can run short of deployable battery energy on long straights). Slipstream or drag differences could also explain it, so this is a likely cause rather than a confirmed one.
+`track_guide.py` turns any session into a driving guide with one line:
 
-**3. Different technique in the slowest corners.**
-At T16 and T17, Russell dropped to 1st gear while Antonelli stayed in 2nd. At T17, Antonelli also began braking about 40 m earlier, suggesting he braked earlier and rolled more speed through the corner in a higher gear. The net effect was small: S3 was the closest sector (0.037 s).
+```python
+from track_guide import track_guide
 
-**4. Data alignment matters.**
-The first time-gap plot, using car data only, was off by about 0.07 s against the official S2 time. Switching to merged telemetry (car + position data) reduced the error to about 0.02–0.03 s. A remaining spike at T17 reverses within about 100 m and doesn't match the speed traces, so it's treated as an artifact. Official sector times were used as the reference throughout.
+track_guide(2026, 'Miami', 'ANT')                         # guide + track character
+track_guide(2026, 'Miami', 'ANT', compare='RUS')          # + who was faster where
+track_guide(2026, 'Miami', 'ANT', compare_session='R')    # + qualifying vs race
+```
 
-**Engineering takeaway:** Antonelli won the lap through corner speed in Sector 1. If his car ran short of energy on the T10–T11 straight, a different deployment plan there could have extended his margin.
+**What it produces**
+
+- **Track character:** full-throttle %, braking zones, slow/medium/fast corners and a suggested downforce level
+- **Corner table:** braking point, entry and minimum speed, gear and action (brake / lift / flat out) for every corner
+- **Gear map** and **driving guide map**
+- **Mini-sector map:** the lap split into 25 sections, each colored by the faster driver
+- **Qualifying vs race comparison** for the same driver
+
+### Driving guide: Miami, Antonelli (qualifying)
+![Driving guide](02_track_guide/images/2026_Miami_ANT_Q_driving_guide.png)
+
+### Who was faster where: Antonelli vs Russell
+![Mini-sectors](02_track_guide/images/2026_Miami_ANT_Q_vs_RUS_minisectors.png)
+
+### Qualifying vs race: Antonelli
+![Qualifying vs race](02_track_guide/images/2026_Miami_ANT_Q_vs_R.png)
+
+**Findings (Miami)**
+
+- **Track character:** 68% of the lap at full throttle, 343 km/h top speed, 9 braking zones (3 heavy: T1, T11, T17), mostly slow corners, which suggests medium downforce.
+- **Qualifying vs race:** Antonelli's race lap was about 4.2 s slower. Fast corners lost the most speed (T3: −34 km/h, T5: −23, T6: −19, often one gear lower), while slow corners barely changed (T11, T16, T17: within 1–4 km/h). A heavier car on worn tires loses the most where grip matters most.
+- **Lift and coast:** the race lap shows a lift before braking into T1 and T17, which doesn't appear in qualifying.
+
+**How it works:** corner positions come from FastF1's circuit info. Each corner's apex is the slowest point within its own window (halfway to its neighbors), and braking points are found by walking back from the apex to where the brake was first applied. Labels are placed with [adjustText](https://github.com/Phlya/adjustText) so they don't overlap.
+
+---
 
 ## Limitations
 
-- Public F1 telemetry is sampled only a few times per second, and the brake channel is on/off rather than brake pressure.
-- Energy deployment isn't in the public data, so Finding 2 is an inference, not a measurement.
+- Public F1 telemetry is sampled only a few times per second, and the brake channel is on/off, not brake pressure.
+- Energy deployment isn't in the public data, so conclusions about it are inferences.
+- The downforce suggestion is a rule of thumb, not a setup model.
 
 ## How to run
 
 ```bash
-git clone <this repo>
+git clone https://github.com/santiagoantunes/f1-telemetry-analysis.git
 cd f1-telemetry-analysis
 python3 -m venv .venv
 source .venv/bin/activate
@@ -69,12 +95,26 @@ F1_USERNAME=your_email
 F1_PASSWORD=your_password
 ```
 
-Then open `lap_comparison.ipynb` in VS Code or Jupyter and run the cells in order. Downloaded data is cached in `cache/`.
+Then open either notebook and run the cells in order. Downloaded data is cached in `cache/`, shared by both projects.
+
+## Project structure
+
+```
+├── 01_lap_comparison/
+│   ├── lap_comparison.ipynb
+│   └── images/
+├── 02_track_guide/
+│   ├── track_guide.py
+│   ├── track_guide.ipynb
+│   └── images/
+├── requirements.txt
+└── README.md
+```
 
 ## Tools
 
-Python · FastF1 · pandas · NumPy · matplotlib · Jupyter
+Python · FastF1 · pandas · NumPy · matplotlib · adjustText · Jupyter
 
 ## Author
 
-Santiago Antunes, Mechanical Engineering, University of Florida
+Santiago Antunes, Mechanical Engineering, University of Florida · [LinkedIn](https://www.linkedin.com/in/santiago-antunes/)
