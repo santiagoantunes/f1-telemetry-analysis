@@ -18,9 +18,11 @@ HEADER = struct.Struct('<HBBBBBQfIIBB')                     # 29 bytes, at the s
 TELEMETRY_CAR = struct.Struct('<HfffBbHBBH4H4B4BH4f4B')     # 60 bytes per car
 MOTION_CAR_SIZE = 60
 LAP_CAR_SIZE = 57
+STATUS_CAR_SIZE = 55
+STATUS_ERS = struct.Struct('<fBfff')        # ERS store, deploy mode, harvested MGU-K, MGU-H, deployed (from byte 37)
 
-MOTION, SESSION, LAP_DATA, TELEMETRY = 0, 1, 2, 6           # packet IDs we use
-EXPECTED_SIZE = {MOTION: 1349, LAP_DATA: 1285, TELEMETRY: 1352}
+MOTION, SESSION, LAP_DATA, TELEMETRY, CAR_STATUS = 0, 1, 2, 6, 7   # packet IDs we use
+EXPECTED_SIZE = {MOTION: 1349, LAP_DATA: 1285, TELEMETRY: 1352, CAR_STATUS: 1239}
 
 TRACKS = {0: 'Melbourne', 2: 'Shanghai', 3: 'Bahrain', 4: 'Barcelona', 5: 'Monaco', 6: 'Montreal',
           7: 'Silverstone', 9: 'Hungaroring', 10: 'Spa', 11: 'Monza', 12: 'Singapore', 13: 'Suzuka',
@@ -29,7 +31,8 @@ TRACKS = {0: 'Melbourne', 2: 'Shanghai', 3: 'Bahrain', 4: 'Barcelona', 5: 'Monac
 
 COLUMNS = ['session_time', 'frame', 'lap', 'sector', 'lap_distance', 'lap_time_s', 'speed', 'throttle', 'brake', 'steer', 'gear',
            'rpm', 'drs', 'x', 'y', 'z', 'tyre_temp_rl', 'tyre_temp_rr', 'tyre_temp_fl',
-           'tyre_temp_fr', 'lap_invalid', 'track']
+           'tyre_temp_fr', 'lap_invalid', 'track',
+           'ers_store_mj', 'ers_mode', 'ers_deployed_mj', 'ers_harvested_mj']   # ERS: battery, mode, used and recovered this lap
 
 
 def fmt_time(ms):
@@ -47,6 +50,7 @@ class Recorder:
         self.rows = 0
         self.pos = (0.0, 0.0, 0.0)
         self.lap = None           # (lap number, sector, lap distance, lap time, invalid)
+        self.ers = [None] * 4     # store MJ, deploy mode, deployed MJ, harvested MJ (empty until the first Car Status packet)
         self.last_lap_num = None
         self.track = 'unknown'
         self.warned = set()
@@ -90,6 +94,11 @@ class Recorder:
             self.last_lap_num = lap_num
             self.lap = (lap_num, sector, distance, current_ms / 1000, invalid)
 
+        elif packet_id == CAR_STATUS:
+            store, mode, harv_k, harv_h, deployed = STATUS_ERS.unpack_from(data, HEADER.size + player * STATUS_CAR_SIZE + 37)
+            # the game reports joules: 4,000,000 J = 4 MJ = a full battery
+            self.ers = [round(store / 1e6, 3), mode, round(deployed / 1e6, 3), round((harv_k + harv_h) / 1e6, 3)]
+
         elif packet_id == TELEMETRY and self.lap is not None:
             t = TELEMETRY_CAR.unpack_from(data, HEADER.size + player * TELEMETRY_CAR.size)
             speed, throttle, steer, brake, gear, rpm, drs = t[0], t[1], t[2], t[3], t[5], t[6], t[7]
@@ -98,7 +107,7 @@ class Recorder:
             row = [round(session_time, 3), frame, lap_num, sector, round(distance, 1),
                    round(lap_time, 3), speed, round(throttle, 3),
                    round(brake, 3), round(steer, 3), gear, rpm, drs,
-                   *(round(v, 1) for v in self.pos), *tyres, invalid, self.track]
+                   *(round(v, 1) for v in self.pos), *tyres, invalid, self.track, *self.ers]
             self.write(row)
             if self.on_sample:                                          # live dashboard
                 sample = dict(zip(COLUMNS, row))

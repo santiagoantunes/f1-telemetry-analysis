@@ -3,18 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Telemetry · Live</title>
+  <title>RaceIQ · Telemetry</title>
+  <link rel="icon" type="image/svg+xml" href="brand/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
   <header class="topbar">
     <div class="title">
-      <span class="mark"></span>
+      <img class="logo" src="brand/mark.svg" alt="RaceIQ" width="64" height="34">
       <div>
-        <small>Telemetry</small>
+        <small><b>Race<em>IQ</em></b> · Telemetry</small>
         <h1 id="track">Waiting for data</h1>
       </div>
       <span class="session" id="session">–</span>
@@ -41,7 +42,7 @@
 
         <!-- speed, revs, gear, pedals -->
         <article class="card gauge-card">
-          <div class="card-head"><h2>Telemetry</h2><span class="meta" id="drs">DRS</span></div>
+          <div class="card-head"><h2>Telemetry</h2><div class="pills"><span class="meta pill" id="ersMode">ERS</span><span class="meta pill" id="drs">DRS</span></div></div>
           <div class="gauge-wrap">
             <canvas id="gauge"></canvas>
             <div class="gauge-center">
@@ -55,6 +56,7 @@
             <div class="pedal"><label>Throttle</label><div class="track"><div class="fill thr" id="thr"></div></div><span id="thrTxt">0%</span></div>
             <div class="pedal"><label>Brake</label><div class="track"><div class="fill brk" id="brk"></div></div><span id="brkTxt">0%</span></div>
             <div class="pedal"><label>Steering</label><div class="track steer"><span id="steer"></span></div><span id="steerTxt">0</span></div>
+            <div class="pedal"><label>ERS</label><div class="track"><div class="fill ers" id="ers"></div></div><span id="ersTxt">–</span></div>
           </div>
         </article>
 
@@ -75,7 +77,8 @@
 
         <!-- delta -->
         <article class="card delta-card">
-          <div class="card-head"><h2>Delta</h2><span class="meta">vs reference lap</span></div>
+          <div class="card-head"><h2>Delta <span id="deltaWho">vs your best lap</span></h2>
+            <div class="mini-seg" id="deltaMode" hidden><button data-mode="ref">Reference</button><button data-mode="ghost" class="active">Ghost</button></div></div>
           <div class="delta" id="delta">–</div>
           <div class="delta-sub" id="deltaSub">ahead · behind</div>
           <canvas id="deltaChart"></canvas>
@@ -155,7 +158,7 @@
         <!-- speed trace -->
         <article class="card trace-card">
           <div class="card-head"><h2>Speed</h2>
-            <span class="meta"><i class="key" style="--c:var(--accent)"></i>This lap <i class="key dashed"></i>Reference</span></div>
+            <span class="meta"><i class="key" style="--c:var(--accent)"></i>This lap <i class="key dashed"></i><span id="traceCmp">Reference</span></span></div>
           <canvas id="trace"></canvas>
         </article>
 
@@ -168,11 +171,12 @@
             <div class="sector" id="s2"><i></i><label>S2</label><b>–</b><small></small></div>
             <div class="sector" id="s3"><i></i><label>S3</label><b>–</b><small></small></div>
           </div>
+          <p class="ers-lap" id="ersLap">ERS this lap: waiting for data</p>
           <div class="progress"><label>Lap progress <span id="progTxt">–</span></label><div class="track"><div class="fill prog" id="prog"></div></div></div>
           <div class="stats">
             <div><label>Last</label><b id="last">–</b></div>
             <div><label>Session best</label><b id="best">–</b></div>
-            <div><label>Reference</label><b id="refTime">–</b></div>
+            <div><label id="refLabel">Reference</label><b id="refTime">–</b></div>
           </div>
         </article>
       </div>
@@ -221,7 +225,7 @@
 
           <!-- coach -->
           <article class="card coach-card">
-            <div class="card-head"><h2>Coach</h2>
+            <div class="card-head"><h2>Delta <span>· coach</span></h2>
               <div class="mini-seg" id="coachMode"><button data-mode="detailed">Detailed</button><button data-mode="simple">Simple</button></div></div>
             <ul class="coach" id="coach"><li class="empty">Messages appear here as you drive past each corner.</li></ul>
           </article>
@@ -240,13 +244,120 @@
       </div>
     </section>
     <section class="tabpanel" id="tab-briefing">
-      <div class="card soon"><small>Coming soon</small><h2>Briefing</h2><p>Choose a track before you drive: corners, gears, braking points, your history there and what to practise.</p></div>
+      <!-- choose what to prepare for -->
+      <article class="card brief-bar">
+        <label>Track<select id="bTrack"></select></label>
+        <div class="bfield"><span>Race length</span>
+          <div class="segment seg5" id="bLength">
+            <button data-len="5">5 laps</button><button data-len="25" class="active">25%</button>
+            <button data-len="35">35%</button><button data-len="50">50%</button><button data-len="100">100%</button>
+          </div>
+        </div>
+        <label>Compare with<select id="bDriver"><option value="ANT">ANT · Kimi Antonelli</option></select></label>
+        <label>Season<select id="bYear"><option>2026</option><option>2025</option><option>2024</option><option>2023</option></select></label>
+        <button class="primary" id="bGhost">Race this ghost</button>
+      </article>
+      <div class="brief-status" id="bStatus">Choose a track to get your briefing.</div>
+
+      <div id="bGrid" hidden>
+        <nav class="segment subnav" id="bViews">
+          <button data-view="overview" class="active">Overview</button><button data-view="setup">Setup</button>
+          <button data-view="strategy">Strategy</button><button data-view="corners">Corners</button>
+        </nav>
+
+        <!-- overview: the track and a short plan -->
+        <div class="bview active" data-view="overview">
+          <div class="b-overview">
+            <article class="card b-track">
+              <div class="card-head"><h2 id="bTrackName">Track</h2><span class="meta" id="bSource"></span></div>
+              <div class="b-map"><canvas id="bMap"></canvas></div>
+              <div class="legend"><span><i style="--c:var(--green)"></i>Full throttle</span><span><i style="--c:var(--yellow)"></i>Lift</span><span><i style="--c:var(--red)"></i>Braking</span></div>
+              <div class="b-stats" id="bStats"></div>
+              <div class="b-history" id="bHistory"></div>
+            </article>
+            <article class="card b-plan">
+              <div class="card-head"><h2>Your plan</h2><span class="meta" id="bPlanMeta"></span></div>
+              <div class="plan-block"><h4>Strategy</h4><div id="bPlanStrategy"></div>
+                <button class="link" data-go="strategy">All strategy options →</button></div>
+              <div class="plan-block"><h4>Key setup</h4><div class="keyset" id="bKeySetup"></div>
+                <button class="link" data-go="setup">Full setup and why →</button></div>
+              <div class="plan-block"><h4>Focus on</h4><ul class="practise" id="bFocus"></ul>
+                <button class="link" data-go="corners">Corner by corner →</button></div>
+            </article>
+          </div>
+        </div>
+
+        <!-- setup -->
+        <div class="bview" data-view="setup">
+          <article class="card b-setup">
+            <div class="card-head"><h2>Setup</h2><span class="meta" id="bLevel"></span></div>
+            <div class="setup" id="bSetup"></div>
+            <div class="b-sources" id="bSources"></div>
+          </article>
+        </div>
+
+        <!-- strategy -->
+        <div class="bview" data-view="strategy">
+          <div class="b-two">
+            <article class="card b-strategy">
+              <div class="card-head"><h2>Strategy</h2><span class="meta" id="bLaps"></span></div>
+              <div id="bPlans"></div>
+              <ul class="tips" id="bTips"></ul>
+            </article>
+            <article class="card b-ers">
+              <div class="card-head"><h2>2026 cars · ERS</h2><span class="meta">boost</span></div>
+              <ul class="tips" id="bErs"></ul>
+            </article>
+          </div>
+        </div>
+
+        <!-- corners -->
+        <div class="bview" data-view="corners">
+          <div class="b-two">
+            <article class="card b-corners">
+              <div class="card-head"><h2>Corner by corner</h2><span class="meta" id="bCornerTitle"></span></div>
+              <div class="table-wrap"><table class="ctable" id="bCorners"></table></div>
+              <div class="b-split" id="bSplit"></div>
+            </article>
+            <article class="card b-practise">
+              <div class="card-head"><h2>What to practise</h2><span class="meta">from your laps here</span></div>
+              <ul class="practise" id="bPractise"></ul>
+            </article>
+          </div>
+        </div>
+      </div>
     </section>
     <section class="tabpanel" id="tab-session">
-      <div class="card soon"><small>Coming soon</small><h2>Session</h2><p>Lap times, lap against lap and consistency, while you're still in the session.</p></div>
+      <!-- choose a recording -->
+      <article class="card brief-bar">
+        <label>Recording<select id="sFile"></select></label>
+        <button class="primary" id="sRefresh">Refresh</button>
+      </article>
+      <div class="brief-status" id="sStatus">Loading your sessions…</div>
+
+      <div id="sGrid" hidden>
+        <div class="s-kpis" id="sKpis"></div>
+
+        <div class="b-two">
+          <article class="card">
+            <div class="card-head"><h2>Lap times</h2><span class="meta">every complete lap</span></div>
+            <div class="s-chart"><canvas id="sChart"></canvas></div>
+            <div class="legend"><span><i style="--c:var(--purple)"></i>Best</span><span><i style="--c:var(--accent)"></i>Valid</span><span><i style="--c:var(--red)"></i>Invalid</span><span><i style="--c:var(--muted)"></i>Average</span></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>Where the time is</h2><span class="meta">average vs your best, per corner</span></div>
+            <ul class="s-corners" id="sCorners"></ul>
+          </article>
+        </div>
+
+        <article class="card s-laps">
+          <div class="card-head"><h2>Laps</h2><span class="meta">best sectors in purple</span></div>
+          <div class="table-wrap"><table class="ctable" id="sLaps"></table></div>
+        </article>
+      </div>
     </section>
   </main>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

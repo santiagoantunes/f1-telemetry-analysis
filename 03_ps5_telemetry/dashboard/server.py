@@ -19,6 +19,7 @@ from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+os.environ.setdefault('MPLBACKEND', 'Agg')           # track_guide imports matplotlib: never open windows
 import numpy as np
 import pandas as pd
 
@@ -26,8 +27,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)                       # 03_ps5_telemetry
 ROOT = os.path.dirname(PROJECT)                       # F1-Telemetry (where .env and cache/ live)
 sys.path.insert(0, PROJECT)
+sys.path.insert(0, os.path.join(ROOT, '02_track_guide'))
 import ps5_analysis as pa                             # noqa: E402
 import recorder                                       # noqa: E402
+import briefing                                       # noqa: E402  (setup + strategy knowledge)
 
 HTTP_PORT = 8000
 SEND_RATE = 30                                        # updates per second sent to the browser
@@ -170,7 +173,8 @@ class Ghost:
                 title = f'{driver} · {year} {event.replace(" Grand Prix", "")} {session_type} · {pa.fmt_time(real_time)}'
             data = {c: np.round(np.interp(grid, d, lap[c]), 3).tolist()
                     for c in ['lap_time_s', 'speed', 'brake', 'throttle', 'gear']}
-            self.publish({'type': kind, 'status': 'ready', 'label': label, 'title': title,
+            lap_time = float(real_time) if kind == 'real' else float(REF.info['lap_time'])
+            self.publish({'type': kind, 'status': 'ready', 'label': label, 'title': title, 'lap_time': lap_time,
                           'dist': grid.tolist(), **data})
             print(f'Ghost ready: {title}')
         except Exception as e:                                   # no login, no internet, no such driver...
@@ -206,6 +210,178 @@ def drivers_for(year, event, session_type):
             raise ValueError('No drivers found for that session')
         _drivers_cache[key] = out
     return _drivers_cache[key]
+
+
+# ---------------------------------------------------------------- briefing (before you drive)
+
+def json_safe(obj):
+    """NaN is not valid JSON, and numpy numbers aren't either: turn them into plain Python."""
+    if isinstance(obj, dict):
+        return {str(k): json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if hasattr(obj, 'item'):
+        obj = obj.item()
+    if isinstance(obj, float) and not np.isfinite(obj):
+        return None
+    return obj
+
+
+def recording_track(path):
+    t = pd.read_csv(path, usecols=['track'], nrows=3000)['track']
+    t = t[t != 'unknown'].mode()
+    return t.iloc[0] if len(t) else None
+
+
+def track_list():
+    """Tracks you've driven (with how many sessions), then every other track the game has."""
+    counts = {}
+    for path in pa.list_sessions():
+        try:
+            t = recording_track(path)
+        except Exception:
+            continue
+        if t:
+            counts[t] = counts.get(t, 0) + 1
+    driven = [{'track': t, 'sessions': n} for t, n in sorted(counts.items())]
+    others = [{'track': t, 'sessions': 0} for t in sorted(TRACK_EVENTS) if t not in counts]
+    return driven + others
+
+
+def outline_of(x, y, states=None, step=5):
+    """Points for drawing a track (every few samples is enough)."""
+    idx = np.arange(0, len(x), step)
+    out = {'outline': np.round(np.column_stack([np.asarray(x)[idx], np.asarray(y)[idx]]), 1).tolist()}
+    if states is not None:
+        out['states'] = [states[i] for i in idx]
+    return out
+
+
+def driving_states(throttle, brake):
+    return ['brake' if b else 'full' if t >= 95 else 'lift' for t, b in zip(throttle, brake)]
+
+
+_brief_cache = {}
+
+
+def build_briefing(track, year, driver, session_type):
+    key = (track, year, driver, session_type)
+    if key in _brief_cache:
+        return _brief_cache[key]
+    import track_guide
+    event = TRACK_EVENTS.get(track, track)
+    out = {'track': track, 'event': event}
+
+    # ---- my history at this track
+    history, best = [], None
+    for path in pa.list_sessions():
+        try:
+            if recording_track(path) != track:
+                continue
+            df = pa.load_session(path)
+            table = pa.lap_table(df)
+        except Exception:
+            continue
+        if table.empty:
+            continue
+        valid = table[table['Valid']]
+        name = os.path.basename(path).replace('session_', '').replace('.csv', '')
+        history.append({'date': name[:10], 'laps': len(table), 'valid': len(valid),
+                        'best': valid['Time'].min() if len(valid) else None, 'fastest': table['Time'].min()})
+        if len(valid) and (best is None or valid['Time'].min() < best[0]):
+            best = (valid['Time'].min(), df, int(valid.loc[valid['Time'].idxmin(), 'Lap']))
+    out['history'] = history
+
+    if best:
+        lap_time, df, n = best
+        tel = pa.game_telemetry(df, n)
+        try:
+            numbers, fractions = pa.real_corners(year, event)
+            circuit, out['official'] = pa.game_circuit(tel, numbers, fractions), True
+        except Exception:
+            circuit, out['official'] = pa.game_circuit(tel), False
+        table, _ = track_guide.build_corner_table(tel, circuit)
+        out.update(has_mine=True, best={'lap': n, 'time': lap_time},
+                   character=list(track_guide.track_character(tel, table).items()),
+                   corners=table.to_dict('records'),
+                   corner_pts=[{'n': int(c.Number), 'x': c.X, 'y': c.Y} for c in circuit.corners.itertuples()],
+                   **outline_of(tel['X'], tel['Y'], driving_states(tel['Throttle'], tel['Brake'])))
+
+        # what to practise: the corners with the most time to find, named like the official corners
+        cons = pa.consistency_table(df)
+        cd = circuit.corners['Distance'].to_numpy()
+        items = []
+        for row in cons.sort_values('Time to find (s)', ascending=False).head(3).itertuples():
+            name = f"T{int(circuit.corners['Number'].iloc[np.argmin(np.abs(cd - row[2]))])}" if out['official'] else row.Corner
+            tips = []
+            spread = row._4                                            # 'Brake spread (± m)'
+            if spread == spread and spread >= 20:
+                tips.append(f'Your braking point moves by ±{spread:.0f} m from lap to lap. Pick a fixed marker and brake there every time.')
+            if row._6 >= 10:                                           # 'Min speed spread (±)'
+                tips.append(f'Your minimum speed changes by ±{row._6:.0f} km/h. Aim for the same line and the same apex every lap.')
+            if not tips:
+                tips.append('Consistent, but slower than your best here. Carry a little more speed to the apex.')
+            items.append({'corner': name, 'time': row._9, 'tips': tips})
+        out['practice'] = items
+        # slides / spins in your laps here: the setup advice adds rear stability if there are any
+        out['slides'] = []
+        for note in briefing.personal_notes(df, pa):
+            if note['kind'] != 'slides':
+                continue
+            name = f"T{int(circuit.corners['Number'].iloc[np.argmin(np.abs(cd - note['d']))])}" if out['official'] else note['corner']
+            note.update(corner=name, text=f"{note['count']} of your laps had a big slide or spin at {name}. "
+                                           'The setup adds rear stability; on track, be patient with the throttle on the exit.')
+            out['slides'].append(note)
+
+        # me vs a real driver, corner by corner
+        try:
+            c = pa.compare_to_real(df, year, event, driver, lap=n, session_type=session_type)
+            rt = pa.real_corner_table(c)
+            cols = list(rt.columns)
+            pick = lambda prefix, who: next(k for k in cols if k.startswith(prefix) and who in k)
+            # split each corner's time into driving and car (metres where both are flat out), like the coach does
+            step = np.diff(c['gap'], prepend=c['gap'][0])
+            flat = (c['throttle_me'] >= 0.95) & (c['throttle_real'] >= 0.95)
+            at, grid = c['corner_at'], c['grid']
+            edges = np.r_[0, (at[:-1] + at[1:]) / 2, grid[-1]]
+            zones = [(grid >= edges[k]) & (grid < edges[k + 1]) for k in range(len(at))]
+            real_rows = [{'corner': r['Corner'],
+                          'drive': round(float(step[zones[k] & ~flat].sum()), 3), 'car': round(float(step[zones[k] & flat].sum()), 3),
+                          'brake_me': r[pick('Brake', 'Me')], 'brake_real': r[pick('Brake', driver)],
+                          'min_me': r[pick('Min speed', 'Me')], 'min_real': r[pick('Min speed', driver)],
+                          'gear_me': r[pick('Gear', 'Me')], 'gear_real': r[pick('Gear', driver)],
+                          'lost': r['Time lost (s)']} for k, (_, r) in enumerate(rt.iterrows())]
+            out['real'] = {'driver': driver, 'lap_time': c['real_time'], 'rows': real_rows,
+                           'split': list(pa.time_loss_split(c).items()),
+                           'title': f'{driver} · {year} {event.replace(" Grand Prix", "")} {session_type}'}
+        except Exception as e:
+            out['real'] = {'error': str(e) or type(e).__name__}
+    else:
+        # never driven here: the real driver's lap is the guide (project 02)
+        out['has_mine'] = False
+        try:
+            import fastf1
+            session = fastf1.get_session(year, event, session_type)
+            session.load(weather=False, messages=False)
+            lap = session.laps.pick_drivers(driver).pick_fastest()
+            tel = lap.get_telemetry().add_distance()
+            ci = session.get_circuit_info()
+            table, _ = track_guide.build_corner_table(tel, ci)
+            angle = ci.rotation / 180 * np.pi
+            xy = track_guide.rotate(np.column_stack([tel['X'], tel['Y']]), angle)
+            cxy = track_guide.rotate(ci.corners[['X', 'Y']].to_numpy(), angle)
+            out.update(character=list(track_guide.track_character(tel, table).items()),
+                       corners=table.to_dict('records'), official=True,
+                       corner_pts=[{'n': int(num), 'x': p[0], 'y': p[1]} for num, p in zip(ci.corners['Number'], cxy)],
+                       **outline_of(xy[:, 0], xy[:, 1], driving_states(tel['Throttle'], tel['Brake']), step=2),
+                       real={'driver': driver, 'lap_time': lap['LapTime'].total_seconds(), 'rows': [],
+                             'title': f'{driver} · {year} {event.replace(" Grand Prix", "")} {session_type}'})
+        except Exception as e:
+            out['error'] = f'No laps of yours here yet, and the real lap could not be loaded: {e}'
+    out = json_safe(out)
+    if 'error' not in out:
+        _brief_cache[key] = out
+    return out
 
 
 # ---------------------------------------------------------------- live state
@@ -248,6 +424,54 @@ LIVE = Live(REF)
 RECORDER = None
 
 
+# ---------------------------------------------------------------- Session tab
+
+SESSION_FILE = None        # the recording being made (live) or played back (replay)
+SESSION_CACHE = {}         # (path, last change) -> result, so opening the tab again is instant
+
+
+def session_list():
+    """Every recording, newest first, with its track. The one in use right now is marked."""
+    out = []
+    for path in pa.list_sessions():
+        try:
+            track = recording_track(path)
+        except Exception:
+            continue                                  # empty or broken file
+        name = os.path.basename(path)
+        out.append({'file': name, 'track': track or 'unknown',
+                    'current': SESSION_FILE is not None and os.path.abspath(path) == os.path.abspath(SESSION_FILE)})
+    return out
+
+
+def build_session(path):
+    """Lap table, summary and where the time is, for one recording (same functions as the notebook)."""
+    key = (path, os.path.getmtime(path))
+    if key in SESSION_CACHE:
+        return SESSION_CACHE[key]
+    df = pa.load_session(path)
+    table = pa.lap_table(df)
+    if table.empty:
+        return {'error': 'No complete laps in this recording yet. Finish a lap and press Refresh.'}
+    valid = table[table['Valid']]
+    out = {'file': os.path.basename(path), 'track': recording_track(path),
+           'laps': table.to_dict('records'), 'valid': int(len(valid)), 'total': int(len(table))}
+    if not valid.empty:
+        best = valid.loc[valid['Time'].idxmin()]
+        out['best'] = {'lap': int(best['Lap']), 'time': float(best['Time'])}
+        out['best_sectors'] = [float(valid[s].min()) for s in ('S1', 'S2', 'S3')]
+        out['theoretical'] = float(sum(out['best_sectors']))   # your best S1 + best S2 + best S3
+        out['average'] = float(valid['Time'].mean())
+        out['spread'] = float(valid['Time'].std()) if len(valid) > 1 else None
+    if len(valid) > 1:                                          # consistency needs at least 2 clean laps
+        cons = pa.consistency_table(df, laps=[int(n) for n in valid['Lap']])
+        out['corners'] = cons.sort_values('Time to find (s)', ascending=False).head(5).to_dict('records')
+    result = json_safe(out)
+    SESSION_CACHE.clear()                                       # keep only the newest result
+    SESSION_CACHE[key] = result
+    return result
+
+
 # ---------------------------------------------------------------- data sources
 
 def udp_source(record_path):
@@ -278,6 +502,7 @@ def replay_source(path, speed, from_lap=1):
         prev_t, prev_lap, last_lap_s, prev_time = None, None, None, 0.0
         for row in df.to_dict('records'):
             s = {k: (v.item() if hasattr(v, 'item') else v) for k, v in row.items()}
+            s = {k: (None if isinstance(v, float) and v != v else v) for k, v in s.items()}   # empty cell (NaN) -> null, NaN isn't valid JSON
             if prev_lap is not None and s['lap'] > prev_lap:
                 last_lap_s = prev_time                                # time shown when the lap ended
             prev_lap, prev_time = s['lap'], s['lap_time_s']
@@ -292,6 +517,12 @@ def replay_source(path, speed, from_lap=1):
 # ---------------------------------------------------------------- web server
 
 class Handler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        # make the browser re-check files every load, so a changed style.css or app.js shows up without a hard refresh
+        if self.path != '/stream':                                    # the stream sets its own
+            self.send_header('Cache-Control', 'no-cache')
+        super().end_headers()
+
     def do_GET(self):
         if self.path == '/stream':
             return self.stream()
@@ -303,10 +534,37 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(GHOST.info)
         if self.path.startswith('/api/ghost'):
             return self.send_json(GHOST.info)
+        if self.path.startswith('/api/tracks'):
+            return self.send_json({'tracks': track_list(), 'current': REF.track})
+        if self.path.startswith('/api/briefing'):
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            try:
+                track = q.get('track', REF.track or 'Miami')
+                out = dict(build_briefing(track, int(q.get('year', 2026)), q.get('driver', 'ANT').upper(), q.get('session', 'Q')))
+                if 'error' not in out:                            # setup and strategy depend on the race length picked
+                    character = dict(out.get('character') or [])
+                    out.update(setup=briefing.setup(character, out.get('slides', [])),
+                               strategy=briefing.strategy(track, q.get('length', '25')),
+                               ers=briefing.ERS_TIPS, sources=briefing.SOURCES)
+                return self.send_json(json_safe(out))
+            except Exception as e:
+                return self.send_json({'error': str(e) or type(e).__name__})
+        if self.path.startswith('/api/sessions'):
+            return self.send_json({'sessions': session_list()})
+        if self.path.startswith('/api/session'):
+            name = parse_qs(urlparse(self.path).query).get('file', [''])[0]
+            path = next((p for p in pa.list_sessions() if os.path.basename(p) == name), None)   # only files in laps/
+            if path is None:
+                return self.send_json({'error': 'Recording not found.'})
+            try:
+                return self.send_json(build_session(path))
+            except Exception as e:
+                return self.send_json({'error': str(e) or type(e).__name__})
         if self.path.startswith('/api/drivers'):
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             try:
-                event = q.get('event') or TRACK_EVENTS.get(REF.track or '', REF.track)
+                track = q.get('track') or REF.track or ''
+                event = q.get('event') or TRACK_EVENTS.get(track, track)
                 if not event:
                     raise ValueError('Track not known yet')
                 return self.send_json({'ok': True, 'drivers': drivers_for(int(q.get('year', 2026)), event, q.get('session', 'Q'))})
@@ -383,11 +641,14 @@ def main():
     except ImportError:
         print('FastF1 not installed: real-driver ghosts are off (your best lap still works).')
 
+    global SESSION_FILE
+    SESSION_FILE = args.replay
     if args.replay:
         source = threading.Thread(target=replay_source, args=(args.replay, args.speed, args.from_lap), daemon=True)
     else:
         os.makedirs(pa.LAPS_FOLDER, exist_ok=True)
         path = os.path.join(pa.LAPS_FOLDER, datetime.now().strftime('session_%Y-%m-%d_%H-%M-%S.csv'))
+        SESSION_FILE = path
         source = threading.Thread(target=udp_source, args=(path,), daemon=True)
     source.start()
 

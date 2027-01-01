@@ -109,6 +109,8 @@ function onSample(s) {
   if (s.lap !== lapNum) {                              // a new lap started
     if (lapNum !== null && s.last_lap_s) { splits[2] = s.last_lap_s; finishSector(2); }
     trail = []; trace = []; lapNum = s.lap; sectorNow = s.sector;
+    // Session tab open on the recording you're making: add the lap you just finished (after the file saves)
+    if ($('tab-session').classList.contains('active') && sessCurrent && $('sFile').value === sessCurrent) setTimeout(loadSession, 1500);
     cornersDone = new Set(); cornerRows = []; renderCornerTable();
     if (s.lap_distance < 100) { splits = []; sectorClass = []; }
   }
@@ -140,7 +142,8 @@ function onSample(s) {
 function finishSector(i) {
   if (splits[i] == null || (i && splits[i - 1] == null)) return;
   const mine = splits[i] - (i ? splits[i - 1] : 0);
-  const theirs = ref && ref.available ? ref.sectors[i] - (i ? ref.sectors[i - 1] : 0) : null;
+  const cs = compSplits();
+  const theirs = cs ? cs[i] - (i ? cs[i - 1] : 0) : null;
   const best = bestSector[i];
   if (theirs != null && mine <= theirs && (best == null || mine <= best)) sectorClass[i] = 's-purple';
   else if (theirs != null && mine <= theirs) sectorClass[i] = 's-green';
@@ -178,6 +181,28 @@ function fit(canvas) {                               // sharp drawing on retina 
 // ---------------------------------------------------------------- numbers
 const RING = 2 * Math.PI * 33;                         // circumference of the tyre rings
 
+// ERS: the battery holds 4 MJ, and the rules let you deploy up to 4 MJ per lap
+const ERS_MAX_MJ = 4;
+const ERS_MODES = ['None', 'Medium', 'Hotlap', 'Overtake'];      // the game's deploy modes 0-3
+
+function updateErs(s) {
+  const mode = $('ersMode');
+  if (s.ers_store_mj == null) {                                   // older recordings have no ERS columns
+    $('ers').style.width = '0%';
+    $('ersTxt').textContent = '–';
+    mode.textContent = 'ERS';
+    mode.className = 'meta pill';
+    $('ersLap').textContent = 'ERS this lap: not in this recording';
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(s.ers_store_mj / ERS_MAX_MJ * 100)));
+  $('ers').style.width = `${pct}%`;
+  $('ersTxt').textContent = `${pct}%`;
+  mode.textContent = `ERS · ${ERS_MODES[s.ers_mode] ?? s.ers_mode}`;
+  mode.className = 'meta pill' + (s.ers_mode === 3 ? ' boost' : s.ers_mode > 0 ? ' on' : '');
+  $('ersLap').innerHTML = `ERS this lap: used <b>${s.ers_deployed_mj.toFixed(1)}</b> / ${ERS_MAX_MJ} MJ · recovered <b>${s.ers_harvested_mj.toFixed(1)}</b> MJ`;
+}
+
 function updateText(s) {
   $('track').textContent = s.track && s.track !== 'unknown' ? s.track : 'Waiting for data';
   $('session').textContent = `Lap ${s.lap}`;
@@ -192,17 +217,21 @@ function updateText(s) {
   $('brk').style.width = `${brk}%`; $('brkTxt').textContent = `${brk}%`;
   $('steer').style.left = `calc(${50 + s.steer * 50}% - 5px)`;
   $('steerTxt').textContent = s.steer.toFixed(2);
+  updateErs(s);
 
-  // delta to the reference lap: negative = ahead
-  const d = s.delta, el = $('delta');
+  // delta: negative = ahead. Against the ghost when you're racing one, otherwise against your best lap
+  const vsGhost = deltaVsGhost();
+  const who = vsGhost ? ghostName() : 'your best lap';
+  $('deltaWho').textContent = `vs ${who}`;
+  const d = vsGhost ? (s.lap_distance >= 0 ? s.lap_time_s - ghostTimeAt(s.lap_distance) : null) : s.delta;
+  const el = $('delta');
   if (d == null) {
     el.textContent = '–'; el.className = 'delta';
-    $('deltaSub').textContent = 'Starts once you have a valid lap at this track';
+    $('deltaSub').textContent = vsGhost ? 'Starts when you cross the line' : 'Starts once you have a valid lap at this track';
   } else {
     el.textContent = signed(d);
     el.className = `delta ${Math.abs(d) < 0.0005 ? '' : d < 0 ? 'ahead' : 'behind'}`;
-    $('deltaSub').textContent = Math.abs(d) < 0.0005 ? 'Level with your reference lap'
-      : d < 0 ? 'Ahead of your reference lap' : 'Behind your reference lap';
+    $('deltaSub').textContent = Math.abs(d) < 0.0005 ? `Level with ${who}` : d < 0 ? `Ahead of ${who}` : `Behind ${who}`;
   }
 
   $('cur').textContent = fmt(s.lap_time_s);
@@ -214,8 +243,13 @@ function updateText(s) {
   $('last').textContent = fmt(s.last_lap_s);
   $('best').textContent = fmt(s.session_best);
 
-  // sectors: my time and the difference to the reference lap's sector
-  const refSplits = ref && ref.available ? ref.sectors : null;
+  // the lap card's comparison line follows the delta: the ghost's lap time while you race it
+  $('refLabel').textContent = vsGhost && ghost.type === 'real' ? `${ghost.label} · ghost` : 'Reference';
+  $('traceCmp').textContent = vsGhost && ghost.type === 'real' ? ghost.label : 'Reference';
+  $('refTime').textContent = vsGhost && ghost.lap_time ? fmt(ghost.lap_time) : ref && ref.available ? fmt(ref.lap_time) : '–';
+
+  // sectors: my time and the difference to the same sector of the ghost / reference lap
+  const refSplits = compSplits();
   [0, 1, 2].forEach((i) => {
     const box = $(`s${i + 1}`);
     let cls = 'sector', time = '–', diff = '';
@@ -410,7 +444,26 @@ const interp = (x, xs, ys) => {                      // like np.interp, for sort
   return ys[lo] + ((ys[hi] - ys[lo]) * (x - xs[lo])) / (xs[hi] - xs[lo]);
 };
 const ghostTimeAt = (d) => interp(d, ghost.dist, ghost.lap_time_s);   // ghost's lap time at a distance
+const ghostName = () => (ghost && ghost.type === 'best' ? 'your best lap' : ghost ? ghost.label : 'ghost');
+
+// the Live delta follows the ghost while you race one (you can switch back to your reference lap)
+let deltaPref = 'ghost';
+const deltaVsGhost = () => ghostReady() && ghostOnLive && deltaPref === 'ghost';
+function updateDeltaToggle() {
+  $('deltaMode').hidden = !(ghostReady() && ghostOnLive && ghost.type === 'real');   // "best" ghost = the reference anyway
+  document.querySelectorAll('#deltaMode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === deltaPref));
+}
+document.querySelectorAll('#deltaMode button').forEach((b) => b.addEventListener('click', () => {
+  deltaPref = b.dataset.mode; updateDeltaToggle(); dirty = true;
+}));
 const ghostDistAt = (t) => interp(t, ghost.lap_time_s, ghost.dist);   // ghost's distance at a lap time
+
+// the sector times we compare with: the ghost's while you race it, otherwise your reference lap's
+function compSplits() {
+  if (!(ref && ref.available)) return null;
+  if (deltaVsGhost()) return [ghostTimeAt(ref.sector_d[0]), ghostTimeAt(ref.sector_d[1]), ghostTimeAt(ref.length)];
+  return ref.sectors;
+}
 
 async function loadGhost(version) {
   ghostVersion = version;
@@ -428,6 +481,8 @@ async function loadGhost(version) {
   $('ghostToggle').classList.toggle('on', ghostOnLive);
   document.querySelector('.ghost-key').hidden = !(ghost.status === 'ready' && ghostOnLive);
   $('coachLive').hidden = true;
+  deltaPref = 'ghost';                              // a new ghost: race it
+  updateDeltaToggle();
   invalidateMaps(); dirty = true;
 }
 
@@ -446,6 +501,7 @@ $('ghostToggle').addEventListener('click', () => {
   ghostOnLive = !ghostOnLive;
   $('ghostToggle').classList.toggle('on', ghostOnLive);
   document.querySelector('.ghost-key').hidden = !ghostOnLive;
+  updateDeltaToggle();
   invalidateMaps(); dirty = true;
 });
 const FALLBACK_DRIVERS = TEAMS.slice(1).flatMap((t) => t.drivers.split(' · ').map((code) => ({ code, name: code, team: t.name })));
@@ -512,15 +568,22 @@ function compareCorner(k) {
   if (mine.length < 5 || mine[0].d > zs + 30) return null;       // joined in the middle of this corner
   const myBrakeP = mine.find((p) => p.d <= apex + 20 && p.b > 0.1);
   const myMin = mine.reduce((a, p) => (p.v < a.v ? p : a));
-  const myT = (x) => interp(x, trace.map((p) => p.d), trace.map((p) => p.lt));
-
+  
   const idx = ghost.dist.map((d, i) => i).filter((i) => ghost.dist[i] >= zs && ghost.dist[i] <= ze);
   const gBrakeI = idx.find((i) => ghost.dist[i] <= apex + 20 && ghost.brake[i] > 0.1);
   const gMinI = idx.reduce((a, i) => (ghost.speed[i] < ghost.speed[a] ? i : a), idx[0]);
 
-  const dt = (myT(ze) - ghostTimeAt(ze)) - (myT(zs) - ghostTimeAt(zs));   // time you lost (+) or gained (−) here
+  // time you lost (+) or gained (−) here, split in two: metres where you're BOTH flat out are the car
+  // (power and drag), everything else (braking, turning, part throttle) is your driving
+  let dt = 0, dtCar = 0;
+  for (let i = 1; i < mine.length; i++) {
+    const a = mine[i - 1], b = mine[i];
+    const step = (b.lt - a.lt) - (ghostTimeAt(b.d) - ghostTimeAt(a.d));
+    dt += step;
+    if (b.t >= 0.95 && interp(b.d, ghost.dist, ghost.throttle) >= 0.95) dtCar += step;
+  }
   return {
-    k, n: ref.corners[k].n, dt,
+    k, n: ref.corners[k].n, dt, dtCar, dtDrive: dt - dtCar, real: ghost.type === 'real',
     myBrake: myBrakeP ? Math.round(myBrakeP.d) : null, gBrake: gBrakeI != null ? Math.round(ghost.dist[gBrakeI]) : null,
     myMin: Math.round(myMin.v), gMin: Math.round(ghost.speed[gMinI]),
     myGear: myMin.g, gGear: Math.round(ghost.gear[gMinI]),
@@ -538,6 +601,10 @@ function setCoachMode(mode) {
 }
 document.querySelectorAll('#coachMode button').forEach((b) => b.addEventListener('click', () => setCoachMode(b.dataset.mode)));
 
+// against a real driver only the driving part is judged (the car part isn't you); against yourself it's all driving
+const judged = (r) => (r.real ? r.dtDrive : r.dt);
+const carNote = (r) => (r.real && Math.abs(r.dtCar) >= 0.05 ? r.dtCar : null);
+
 const ORD = { 1: '1st', 2: '2nd', 3: '3rd' };
 const ord = (n) => ORD[n] || `${n}th`;
 const cap = (t) => t[0].toUpperCase() + t.slice(1);
@@ -554,7 +621,9 @@ function detailedText(r, who) {
   const dv = r.myMin - r.gMin;
   if (Math.abs(dv) >= 3) parts.push(`${Math.abs(dv)} km/h ${dv > 0 ? 'faster' : 'slower'} at the apex`);
   if (r.myGear !== r.gGear) parts.push(`gear ${r.myGear} vs ${r.gGear}`);
-  return cap(parts.length ? parts.join(', ') : `matched ${who}`);
+  let text = cap(parts.length ? parts.join(', ') : `matched ${who}`);
+  if (carNote(r) != null) text += ` · car on the straight ${signed(r.dtCar)}`;
+  return text;
 }
 
 // "Simple": what happened and what to do, in plain words
@@ -573,24 +642,34 @@ function simpleText(r, who) {
       t = dv < -3 ? `You were ${Math.abs(dv)} km/h slower than ${who} here. Try to keep more speed and get back on the throttle earlier.`
         : dv > 3 ? `You carried more speed through here than ${who}. Nice.` : `Same speed as ${who} here.`;
     }
+  } else if (later > 8 && dv < -3 && judged(r) < -0.02) {
+    t = `You braked later than ${who} and slowed down more, but you won the time back on the exit.`;
   } else if (later > 8 && dv < -3) {
     t = 'You braked too late, so you had to slow down a lot more. Brake a little earlier and you\'ll get through the corner faster.';
   } else if (later > 8) {
     t = `You braked later than ${who} and still kept your speed. Great corner.`;
   } else if (later < -8 && dv > 3) {
     t = 'Braking earlier paid off: you carried more speed through the corner.';
+  } else if (later < -8 && judged(r) < -0.02) {
+    t = `You braked earlier than ${who} and still came out ahead: a clean, safe corner.`;
   } else if (later < -8) {
     t = `You braked earlier than ${who} and didn't get any speed back for it. Try braking a little later.`;
-  } else if (dv < -3) {
+  } else if (dv < -3 && judged(r) >= -0.02) {
     t = 'You braked in the right place but slowed down too much. Let go of the brake a bit sooner.';
+  } else if (dv < -3) {
+    t = `Lower apex speed than ${who}, but a better exit: it paid off.`;
   } else if (dv > 3) {
     t = `Same braking point as ${who}, and more speed through the corner. Good.`;
   } else {
     t = `You matched ${who} here.`;
   }
   if (r.myGear < r.gGear) t += ` You dropped to ${ord(r.myGear)} gear where ${who} used ${ord(r.gGear)}: that usually means you slowed down too much.`;
-  if (r.dt > 0.02) t += ` That cost you ${r.dt.toFixed(2)} s.`;
-  else if (r.dt < -0.02) t += ` That won you ${Math.abs(r.dt).toFixed(2)} s.`;
+  const j = judged(r);
+  if (j > 0.02) t += ` That cost you ${j.toFixed(2)} s.`;
+  else if (j < -0.02) t += ` That won you ${Math.abs(j).toFixed(2)} s.`;
+  const car = carNote(r);
+  if (car != null) t += car > 0 ? ` Another ${car.toFixed(2)} s was their car on the straight, not you.`
+                                : ` Your car gained ${Math.abs(car).toFixed(2)} s on the straight.`;
   return t;
 }
 
@@ -604,10 +683,10 @@ function renderCoach() {
   if (!coachFeed.length) return;
   const text = (c) => (coachMode === 'simple' ? simpleText(c, c.who) : detailedText(c, c.who));
   $('coach').innerHTML = coachFeed.map((c) =>
-    `<li><span class="c">C${c.n}</span><span>${text(c)}</span><span class="t ${c.dt <= 0 ? 'gain' : 'loss'}">${signed(c.dt)}</span></li>`).join('');
+    `<li><span class="c">C${c.n}</span><span>${text(c)}</span><span class="t ${judged(c) <= 0 ? 'gain' : 'loss'}">${signed(judged(c))}</span></li>`).join('');
   const r = coachFeed[0];
   $('coachLive').hidden = !ghostOnLive;
-  $('coachLive').innerHTML = `<b>C${r.n}</b>${text(r)} · <span class="t ${r.dt <= 0 ? 'gain' : 'loss'}">${signed(r.dt)}</span>`;
+  $('coachLive').innerHTML = `<b>C${r.n}</b>${text(r)} · <span class="t ${judged(r) <= 0 ? 'gain' : 'loss'}">${signed(judged(r))}</span>`;
 }
 
 function renderCornerTable() {
@@ -618,7 +697,7 @@ function renderCornerTable() {
   const v = (a, b, unit = '') => `${a ?? '–'}${a != null ? unit : ''} <em>/ ${b ?? '–'}${b != null ? unit : ''}</em>`;
   $('cornerRows').innerHTML = cornerRows.map((r) => `<tr><td>C${r.n}</td><td>${v(r.myBrake, r.gBrake, ' m')}</td>
     <td>${v(r.myMin, r.gMin, ' km/h')}</td><td>${v(r.myGear, r.gGear)}</td>
-    <td class="t ${r.dt <= 0 ? 'gain' : 'loss'}">${signed(r.dt)}</td></tr>`).join('');
+    <td class="t ${judged(r) <= 0 ? 'gain' : 'loss'}">${signed(judged(r))}${carNote(r) != null ? ` <em>· car ${signed(r.dtCar)}</em>` : ''}</td></tr>`).join('');
 }
 
 function updateGhostGap(s) {
@@ -648,7 +727,8 @@ function drawTrace() {
     ctx.textAlign = 'center'; ctx.fillStyle = C.muted;
     ref.corners.forEach((c) => ctx.fillText(c.n, X(c.d), h - 6));
     ctx.strokeStyle = '#7d7d85'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
-    ctx.beginPath(); ref.dist.forEach((d, i) => (i ? ctx.lineTo(X(d), Y(ref.speed[i])) : ctx.moveTo(X(d), Y(ref.speed[i]))));
+    const cmp = deltaVsGhost() ? { dist: ghost.dist, speed: ghost.speed } : ref;   // the ghost's lap while you race it
+    ctx.beginPath(); cmp.dist.forEach((d, i) => (i ? ctx.lineTo(X(d), Y(cmp.speed[i])) : ctx.moveTo(X(d), Y(cmp.speed[i]))));
     ctx.stroke(); ctx.setLineDash([]);
   }
   if (trace.length > 1) {
@@ -684,7 +764,9 @@ function drawDeltaChart() {
   const { ctx, w, h } = fit($('deltaChart'));
   // smoothing (average of 15 points, about 30 m): in slow corners a few metres of difference in where
   // each lap measures its distance shows up as a fake spike of several tenths
-  const raw = trace.filter((p) => p.delta != null);
+  const vsGhost = deltaVsGhost();
+  const raw = vsGhost ? trace.map((p) => ({ d: p.d, delta: p.lt - ghostTimeAt(p.d) }))   // gap to the ghost
+                      : trace.filter((p) => p.delta != null);
   const pts = raw.map((p, i) => {
     const win = raw.slice(Math.max(0, i - 7), i + 8);
     return { d: p.d, delta: win.reduce((a, q) => a + q.delta, 0) / win.length };
@@ -715,6 +797,199 @@ function drawDeltaChart() {
   });
 }
 
+// ---------------------------------------------------------------- briefing (before you drive)
+let brief = null, briefReady = false, bLen = '25';
+const TYRE = { Soft: ['S', '#ef4b4b'], Medium: ['M', '#e8c547'], Hard: ['H', '#f2f2f3'] };
+const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function fillDriverSelect(sel, list) {
+  const keep = sel.value || 'ANT';
+  sel.innerHTML = [...new Set(list.map((d) => d.team))].map((team) => `<optgroup label="${esc(team)}">${
+    list.filter((d) => d.team === team).map((d) => `<option value="${d.code}">${d.name === d.code ? d.code : `${d.code} · ${esc(d.name)}`}</option>`).join('')
+  }</optgroup>`).join('');
+  sel.value = list.some((d) => d.code === keep) ? keep : list[0].code;
+}
+
+async function openBriefing() {
+  if (briefReady) { drawBriefMap(); return; }
+  briefReady = true;
+  const res = await (await fetch('/api/tracks')).json();
+  const sel = $('bTrack');
+  sel.innerHTML = res.tracks.map((t) => `<option value="${esc(t.track)}">${esc(t.track)}${t.sessions ? ` · ${t.sessions} session${t.sessions > 1 ? 's' : ''}` : ''}</option>`).join('');
+  const driven = res.tracks.find((t) => t.sessions);
+  sel.value = res.current || (driven ? driven.track : 'Miami');
+  await loadBriefDrivers();
+  loadBriefing();
+}
+
+async function loadBriefDrivers() {
+  try {
+    const q = new URLSearchParams({ year: $('bYear').value, session: 'Q', track: $('bTrack').value });
+    const res = await (await fetch(`/api/drivers?${q}`)).json();
+    if (!res.ok) throw new Error(res.message);
+    fillDriverSelect($('bDriver'), res.drivers);
+  } catch (e) {
+    fillDriverSelect($('bDriver'), FALLBACK_DRIVERS);
+  }
+}
+
+async function loadBriefing() {
+  const st = $('bStatus');
+  st.className = 'brief-status';
+  st.textContent = 'Loading your briefing… the first time with a real driver can take up to a minute.';
+  const q = new URLSearchParams({ track: $('bTrack').value, length: bLen, driver: $('bDriver').value, year: $('bYear').value, session: 'Q' });
+  try {
+    brief = await (await fetch(`/api/briefing?${q}`)).json();
+  } catch (e) {
+    brief = { error: 'Could not reach the server.' };
+  }
+  if (brief.error) {
+    st.className = 'brief-status error'; st.textContent = brief.error; $('bGrid').hidden = true; return;
+  }
+  st.textContent = '';
+  $('bGrid').hidden = false;
+  renderBriefing();
+}
+
+function renderBriefing() {
+  const b = brief;
+  $('bTrackName').textContent = b.track;
+  $('bSource').textContent = b.has_mine ? `From your best lap · ${fmt(b.best.time)}` : `From ${b.real && b.real.title ? `${b.real.title} · ${fmt(b.real.lap_time)}` : 'the real lap'}`;
+
+  // track character
+  const ch = Object.fromEntries(b.character || []);
+  const stat = (label, value, wide = false) => `<div class="${wide ? 'wide' : ''}"><label>${label}</label><b>${esc(value)}</b></div>`;
+  $('bStats').innerHTML = [
+    stat('Full throttle', `${ch['Full throttle (% of lap)']}%`), stat('Top speed', `${ch['Top speed (km/h)']} km/h`),
+    stat('Braking zones', `${ch['Braking zones']} · ${ch['Heavy braking zones (≥150 km/h lost)']} heavy`),
+    stat('Slow corners', ch['Slow corners (<120 km/h)']), stat('Medium', ch['Medium corners (120–200 km/h)']),
+    stat('Fast', ch['Fast corners (≥200 km/h)']), stat('Character', ch['Suggested setup'], true),
+  ].join('');
+  $('bHistory').innerHTML = b.history && b.history.length
+    ? b.history.map((h) => `${h.date}: <b>${h.laps} laps</b>, ${h.valid} valid · best valid <b>${fmt(h.best)}</b> · fastest ${fmt(h.fastest)}`).join('<br>')
+    : 'You haven\'t driven here yet. Everything below comes from the real lap.';
+
+  // setup
+  $('bLevel').textContent = `${b.setup.level} downforce · starting point`;
+  $('bSetup').innerHTML = b.setup.groups.map((g) => `<div class="group"><h4>${g.name}</h4>${
+    g.items.map((i) => `<div class="row"><span>${i.item}<small>${i.range}</small></span><b>${i.value}</b><p>${i.why}</p></div>`).join('')
+  }</div>`).join('');
+  $('bSources').innerHTML = `Based on: ${b.sources.map((x) => `<a href="${x.url}" target="_blank" rel="noopener">${x.name}</a>`).join(' · ')}`;
+
+  // strategy
+  const s = b.strategy;
+  $('bLaps').textContent = s.laps ? `${s.laps} laps` : '';
+  $('bPlans').innerHTML = s.plans.map((p) => `<div class="plan"><div class="plan-head"><b>${p.name}</b><div class="tyres-row">${
+    p.stints.map((t) => `<span class="tyre-chip" style="--c:${TYRE[t][1]}">${TYRE[t][0]}</span>`).join('')
+  }</div></div><div class="when">${p.when}</div><p>${p.why}</p></div>`).join('');
+  $('bTips').innerHTML = s.tips.map((t) => `<li>${t}</li>`).join('');
+
+  // practise: slides first, then the corners with the most time to find
+  const items = [
+    ...(b.slides || []).map((n) => `<li><span class="c warn">${n.corner}</span><span>${esc(n.text)}</span></li>`),
+    ...(b.practice || []).map((p) => `<li><span class="c">${p.corner}</span><span>${p.time.toFixed(2)} s to find<em>${p.tips.map(esc).join(' ')}</em></span></li>`),
+  ];
+  $('bPractise').innerHTML = items.length ? items.join('') : '<li>Drive a few laps here and this fills in with your own weak spots.</li>';
+  $('bErs').innerHTML = b.ers.map((t) => `<li>${t}</li>`).join('');
+
+  // overview: a short plan (the first strategy, the key setup values, top 3 things to focus on)
+  const lenLabel = bLen === '5' ? '5-lap race' : `${bLen}% race`;
+  $('bPlanMeta').textContent = s.laps ? `${lenLabel} · ${s.laps} laps` : lenLabel;
+  const p0 = s.plans[0];
+  $('bPlanStrategy').innerHTML = `<div class="plan"><div class="plan-head"><b>${p0.name}</b><div class="tyres-row">${
+    p0.stints.map((t) => `<span class="tyre-chip" style="--c:${TYRE[t][1]}">${TYRE[t][0]}</span>`).join('')
+  }</div></div><div class="when">${p0.when}</div><p>${p0.why}</p></div>`;
+  const items2 = Object.fromEntries(b.setup.groups.flatMap((g) => g.items.map((i) => [i.item, i.value])));
+  const key = [['Front wing', 'Front wing'], ['Rear wing', 'Rear wing'], ['Brake bias', 'Front brake bias'],
+               ['Diff on throttle', 'Differential on throttle'], ['Diff off throttle', 'Differential off throttle'],
+               ['Brake pressure', 'Brake pressure']];
+  $('bKeySetup').innerHTML = key.map(([label, k]) => `<div><label>${label}</label><b>${items2[k] ?? '–'}</b></div>`).join('');
+  const focus = [];
+  if (b.slides && b.slides.length) {
+    focus.push(`<li><span class="c warn">${b.slides.map((n) => n.corner).join(' ')}</span><span>Rear stability<em>${
+      b.slides.length === 1 ? esc(b.slides[0].text) : `You had big slides or spins at ${b.slides.map((n) => n.corner).join(' and ')}. The setup adds rear stability; be patient with the throttle on the exits.`
+    }</em></span></li>`);
+  }
+  (b.practice || []).forEach((p) => {
+    if (focus.length < 3) focus.push(`<li><span class="c">${p.corner}</span><span>${p.time.toFixed(2)} s to find<em>${esc(p.tips[0])}</em></span></li>`);
+  });
+  $('bFocus').innerHTML = focus.length ? focus.join('') : '<li>Drive a few laps here and your own weak spots show up here.</li>';
+
+  // corners: you vs the real driver when you have laps here, otherwise the real lap's corner guide
+  const rows = b.real && b.real.rows && b.real.rows.length ? b.real.rows : null;
+  const who = b.real && b.real.driver ? b.real.driver : 'real';
+  const v = (a, c, unit = '') => `${a ?? '–'}${a != null && a !== '-' ? unit : ''} <em>/ ${c ?? '–'}${c != null && c !== '-' ? unit : ''}</em>`;
+  if (rows) {
+    $('bCornerTitle').textContent = `you / ${b.real.title}`;
+    // driving time is what you can fix; the car part (both flat out) is shown separately
+    $('bCorners').innerHTML = `<thead><tr><th>Corner</th><th>Brake point</th><th>Min speed</th><th>Gear</th><th>Time lost · driving</th><th>Car</th></tr></thead><tbody>${
+      rows.map((r) => `<tr><td>${r.corner}</td><td>${v(r.brake_me, r.brake_real, ' m')}</td><td>${v(r.min_me, r.min_real, ' km/h')}</td>
+        <td>${v(r.gear_me, r.gear_real)}</td><td class="t ${r.drive <= 0 ? 'gain' : 'loss'}">${signed(r.drive)}</td>
+        <td><em>${signed(r.car)}</em></td></tr>`).join('')}</tbody>`;
+    $('bSplit').innerHTML = (b.real.split || []).map(([k, val]) => `<span>${esc(k)}<b>${val} s</b></span>`).join('');
+  } else {
+    $('bCornerTitle').textContent = b.has_mine ? 'your best lap' : (b.real && b.real.title) || '';
+    $('bCorners').innerHTML = `<thead><tr><th>Corner</th><th>Action</th><th>Brake at</th><th>Min speed</th><th>Gear</th></tr></thead><tbody>${
+      (b.corners || []).map((r) => `<tr><td>${r.Corner}</td><td>${r.Action}</td><td>${r['Brake at (m)']}${r['Brake at (m)'] !== '-' ? ' m' : ''}</td>
+        <td>${r['Min speed']} km/h</td><td>${r.Gear}</td></tr>`).join('')}</tbody>`;
+    $('bSplit').innerHTML = b.real && b.real.error ? `<span>Couldn't compare with ${who}: ${esc(b.real.error)}</span>` : '';
+  }
+  drawBriefMap();
+}
+
+function drawBriefMap() {
+  if (!brief || !brief.outline || $('bGrid').hidden) return;
+  const { ctx, w, h } = fit($('bMap'));
+  const pts = brief.outline;
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const pad = 26, scale = Math.min((w - 2 * pad) / (maxX - minX || 1), (h - 2 * pad) / (maxY - minY || 1));
+  const ox = (w - (maxX - minX) * scale) / 2, oy = (h - (maxY - minY) * scale) / 2;
+  const P = (x, y) => [ox + (x - minX) * scale, oy + (maxY - y) * scale];
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#232327'; ctx.lineWidth = 11;
+  ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo(...P(p[0], p[1])) : ctx.moveTo(...P(p[0], p[1])))); ctx.closePath(); ctx.stroke();
+  // the driving guide on top: green / yellow / red, one path per colour
+  ctx.lineWidth = 3.5;
+  let i = 1;
+  while (i < pts.length) {
+    const st = brief.states[i];
+    ctx.strokeStyle = STATE_COLOR[st];
+    ctx.beginPath(); ctx.moveTo(...P(pts[i - 1][0], pts[i - 1][1]));
+    while (i < pts.length && brief.states[i] === st) { ctx.lineTo(...P(pts[i][0], pts[i][1])); i++; }
+    ctx.stroke();
+  }
+  ctx.font = '500 11px Inter, sans-serif'; ctx.fillStyle = C.muted; ctx.textAlign = 'center';
+  (brief.corner_pts || []).forEach((c) => { const [a, b] = P(c.x, c.y); ctx.fillText(c.n, a + 14, b - 12); });
+}
+
+document.querySelector('.tab[data-tab="briefing"]').addEventListener('click', openBriefing);
+
+// Overview / Setup / Strategy / Corners: one view at a time
+function showBriefView(view) {
+  document.querySelectorAll('#bViews button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  document.querySelectorAll('.bview').forEach((v) => v.classList.toggle('active', v.dataset.view === view));
+  if (view === 'overview') drawBriefMap();
+  window.scrollTo({ top: 0 });
+}
+document.querySelectorAll('#bViews button').forEach((b) => b.addEventListener('click', () => showBriefView(b.dataset.view)));
+document.querySelectorAll('.link[data-go]').forEach((b) => b.addEventListener('click', () => showBriefView(b.dataset.go)));
+$('bTrack').addEventListener('change', async () => { await loadBriefDrivers(); loadBriefing(); });
+$('bYear').addEventListener('change', async () => { await loadBriefDrivers(); loadBriefing(); });
+$('bDriver').addEventListener('change', loadBriefing);
+document.querySelectorAll('#bLength button').forEach((btn) => btn.addEventListener('click', () => {
+  document.querySelectorAll('#bLength button').forEach((x) => x.classList.toggle('active', x === btn));
+  bLen = btn.dataset.len;
+  loadBriefing();
+}));
+$('bGhost').addEventListener('click', () => {
+  const q = new URLSearchParams({ type: 'real', driver: $('bDriver').value, year: $('bYear').value, session: 'Q' });
+  fetch(`/api/ghost/set?${q}`);
+  $('bStatus').className = 'brief-status';
+  $('bStatus').textContent = `Loading ${$('bDriver').value} as your ghost. It appears on the Live and Ghost maps when it's ready.`;
+});
+window.addEventListener('resize', () => { if ($('tab-briefing').classList.contains('active')) drawBriefMap(); });
+
 // ---------------------------------------------------------------- draw loop
 function frame() {
   if (dirty) {
@@ -732,3 +1007,134 @@ try { saved = localStorage.getItem('theme'); } catch (e) { /* ignore */ }
 setTheme(TEAMS.find((t) => t.name === saved) || TEAMS[0]);
 connect();
 requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- Session tab
+// Every lap of one recording: summary, lap-time chart, where the time is, and the lap table.
+let sess = null;                 // the last result from /api/session
+let sessReady = false;
+let sessCurrent = null;          // the recording being made right now
+
+const RESTART_MSG = "The server doesn't know this tab yet. Stop it in the terminal (Ctrl+C), start it again, then press Refresh.";
+
+async function openSession() {
+  if (!sessReady) {
+    const st = $('sStatus');
+    let res;
+    try {
+      res = await (await fetch('/api/sessions')).json();
+    } catch (e) {                                   // an old server answers with a "not found" page, not JSON
+      st.className = 'brief-status error'; st.textContent = RESTART_MSG; return;
+    }
+    if (!res.sessions.length) { st.className = 'brief-status'; st.textContent = 'No recordings yet. Drive some laps first.'; return; }
+    sessReady = true;                               // only once the list is filled, so a failed try can be retried
+    // "session_2026-12-31_00-20-03.csv" -> "31 Dec 2026, 00:20"
+    const label = (f) => {
+      const m = f.match(/(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})/);
+      if (!m) return f;
+      const d = new Date(+m[1], +m[2] - 1, +m[3]);
+      return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}, ${m[4]}:${m[5]}`;
+    };
+    $('sFile').innerHTML = res.sessions.map((s) =>
+      `<option value="${esc(s.file)}">${esc(s.track)} · ${label(s.file)}${s.current ? ' · now' : ''}</option>`).join('');
+    const now = res.sessions.find((s) => s.current);
+    sessCurrent = now ? now.file : null;
+    $('sFile').value = now ? now.file : res.sessions[0].file;
+  }
+  loadSession();
+}
+
+async function loadSession() {
+  if (!sessReady) return openSession();            // list not loaded yet: load it first
+  const st = $('sStatus');
+  st.className = 'brief-status';
+  st.textContent = 'Analysing your laps…';
+  try {
+    sess = await (await fetch(`/api/session?file=${encodeURIComponent($('sFile').value)}`)).json();
+  } catch (e) {
+    sess = { error: RESTART_MSG };
+  }
+  if (sess.error) { st.className = 'brief-status error'; st.textContent = sess.error; $('sGrid').hidden = true; return; }
+  st.textContent = '';
+  $('sGrid').hidden = false;
+  renderSession();
+}
+
+function renderSession() {
+  const s = sess;
+  // summary tiles
+  const tile = (label, value, note, cls = '') => `<article class="card ${cls}"><label>${label}</label><b>${value}</b><small>${note}</small></article>`;
+  $('sKpis').innerHTML = s.best ? [
+    tile('Best lap', fmt(s.best.time), `Lap ${s.best.lap}`, 'best'),
+    tile('Theoretical best', fmt(s.theoretical), `${signed(s.theoretical - s.best.time)} s from your best sectors`),
+    tile('Average', fmt(s.average), `${signed(s.average - s.best.time)} s vs best`),
+    tile('Consistency', s.spread == null ? '–' : `± ${s.spread.toFixed(3)}`, 'spread of your valid laps'),
+    tile('Laps', `${s.valid} / ${s.total}`, 'valid / complete'),
+  ].join('') : tile('Laps', `0 / ${s.total}`, 'no valid lap yet');
+
+  // where the time is: corners where your average is furthest from your best
+  const corners = s.corners || [];
+  const top = Math.max(...corners.map((c) => c['Time to find (s)']), 0.001);
+  $('sCorners').innerHTML = corners.length ? corners.map((c) => {
+    const brake = c['Brake spread (± m)'] == null ? '' : `brake point ± ${c['Brake spread (± m)']} m · `;
+    return `<li><b>${c.Corner}</b>
+      <div class="track"><div class="fill" style="width:${c['Time to find (s)'] / top * 100}%;background:var(--accent)"></div></div>
+      <span>${c['Time to find (s)'].toFixed(3)} s</span>
+      <small>at ${c['At (m)'].toLocaleString('en-US')} m · ${brake}apex speed ± ${c['Min speed spread (±)']} km/h</small></li>`;
+  }).join('') : '<li class="empty">Needs at least 2 valid laps.</li>';
+
+  // lap table: best sector of each column in purple (valid laps only)
+  const bs = s.best_sectors || [];
+  const cell = (v, k, valid) => `<td class="${valid && bs[k] != null && Math.abs(v - bs[k]) < 0.0005 ? 'purple' : ''}">${v.toFixed(3)}</td>`;
+  $('sLaps').innerHTML = '<thead><tr><th>Lap</th><th>Time</th><th>S1</th><th>S2</th><th>S3</th><th>Gap</th><th>Top speed</th><th>Status</th></tr></thead><tbody>' +
+    s.laps.map((l) => {
+      const isBest = s.best && l.Lap === s.best.lap;
+      const at = l['Invalid at (m)'];
+      // invalid from the line: the game also cancels the next lap when you cut the last corners
+      const status = l.Valid ? 'Valid' : at == null ? 'Invalid' : at < 50 ? 'Invalid from the start' : `Invalid at ${Math.round(at).toLocaleString('en-US')} m`;
+      return `<tr class="${isBest ? 'best-row' : ''}"><td>${l.Lap}</td><td class="${isBest ? 'purple' : ''}">${fmt(l.Time)}</td>` +
+        cell(l.S1, 0, l.Valid) + cell(l.S2, 1, l.Valid) + cell(l.S3, 2, l.Valid) +
+        `<td>${l['Gap to best'] == null ? '–' : signed(l['Gap to best'])}</td><td>${Math.round(l['Top speed'])} km/h</td>` +
+        `<td class="${l.Valid ? '' : 'bad'}">${status}</td></tr>`;
+    }).join('') + '</tbody>';
+
+  drawSessionChart();
+}
+
+function drawSessionChart() {
+  if (!sess || !sess.laps) return;
+  const { ctx, w, h } = fit($('sChart'));
+  const laps = sess.laps;
+  const fastest = Math.min(...laps.map((l) => l.Time));     // can be an invalid lap, faster than your best
+  // y axis from just under your fastest lap to 5 s above it: one crash lap shouldn't squash the others
+  const lo = fastest - 0.5, hi = Math.min(Math.max(...laps.map((l) => l.Time)), fastest + 5) + 0.2;
+  const L = 44, B = 24, T = 10;
+  const Y = (t) => T + (h - T - B) * (1 - (Math.min(t, hi) - lo) / (hi - lo));
+  const step = (w - L) / laps.length, bw = Math.min(28, step * 0.6);
+
+  ctx.font = '11px Inter, sans-serif'; ctx.fillStyle = C.faint; ctx.strokeStyle = '#232327'; ctx.lineWidth = 1;
+  ctx.textAlign = 'right';
+  for (let k = 0; k <= 4; k++) {                      // grid lines with lap times
+    const t = lo + (hi - lo) * k / 4, y = Y(t);
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.fillText(fmt(t).slice(0, -2), L - 8, y + 4);
+  }
+  ctx.textAlign = 'center';
+  laps.forEach((l, i) => {
+    const x = L + step * (i + 0.5);
+    const isBest = sess.best && l.Lap === sess.best.lap;
+    ctx.fillStyle = isBest ? C.purple : l.Valid ? C.accent : rgba(C.red, 0.55);
+    const y = Y(l.Time);
+    ctx.beginPath(); ctx.roundRect(x - bw / 2, y, bw, h - B - y, 4); ctx.fill();
+    ctx.fillStyle = C.faint; ctx.fillText(l.Lap, x, h - 6);
+  });
+  if (sess.average) {                                 // average of valid laps, dashed
+    const y = Y(sess.average);
+    ctx.setLineDash([4, 4]); ctx.strokeStyle = C.muted;
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(w, y); ctx.stroke(); ctx.setLineDash([]);
+  }
+}
+
+document.querySelector('.tab[data-tab="session"]').addEventListener('click', openSession);
+$('sFile').addEventListener('change', loadSession);
+$('sRefresh').addEventListener('click', loadSession);
+window.addEventListener('resize', () => { if ($('tab-session').classList.contains('active')) drawSessionChart(); });
