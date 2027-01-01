@@ -83,9 +83,9 @@ function connect() {
 }
 
 function setConnection(on) {
-  const state = !on ? 'off' : sample ? 'on' : 'wait';
+  const state = !on ? 'off' : !sample ? 'wait' : sample.replay ? 'replay' : 'on';   // a replay isn't live
   $('conn').className = `conn ${state}`;
-  $('conn').querySelector('span').textContent = { on: 'Live', wait: 'No data yet', off: 'Offline' }[state];
+  $('conn').querySelector('span').textContent = { on: 'Live', replay: 'Replay', wait: 'No data yet', off: 'Offline' }[state];
 }
 
 async function loadReference(version) {
@@ -1007,6 +1007,56 @@ try { saved = localStorage.getItem('theme'); } catch (e) { /* ignore */ }
 setTheme(TEAMS.find((t) => t.name === saved) || TEAMS[0]);
 connect();
 requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- Apex (side panel)
+// Questions go to /api/apex. The server finds the facts and a local model (Ollama) words the answer.
+const apexHistory = [];          // last questions and answers, so follow-ups like "and on-throttle?" work
+
+function apexOpen(open) {
+  $('apex').classList.toggle('open', open);
+  $('apexBtn').classList.toggle('on', open);
+  if (open) $('apexInput').focus();
+}
+
+function apexAdd(cls, html) {
+  const li = document.createElement('li');
+  li.className = cls;
+  li.innerHTML = html;
+  $('apexMsgs').appendChild(li);
+  $('apexMsgs').scrollTop = $('apexMsgs').scrollHeight;
+  return li;
+}
+
+async function apexAsk(question) {
+  question = question.trim();
+  if (!question || $('apexInput').disabled) return;
+  $('apexChips').hidden = true;
+  apexAdd('me', esc(question));
+  const li = apexAdd('bot', '<span class="dots"><i></i><i></i><i></i></span>');
+  $('apexInput').value = '';
+  $('apexInput').disabled = true;
+  let res;
+  try {
+    const r = await fetch('/api/apex', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question, history: apexHistory.slice(-4) }) });
+    res = await r.json();
+  } catch (e) {                                      // an old server has no /api/apex
+    res = { answer: "The server doesn't know Apex yet. Stop it in the terminal (Ctrl+C) and start it again." };
+  }
+  li.innerHTML = esc(res.answer).replace(/\n/g, '<br>') +
+    (res.used && res.used.length ? `<small>From: ${esc(res.used.join(', '))}</small>` : '') +
+    (res.note ? `<small class="note">${esc(res.note)}</small>` : '');
+  $('apexMsgs').scrollTop = $('apexMsgs').scrollHeight;
+  apexHistory.push({ role: 'user', content: question }, { role: 'assistant', content: res.answer });
+  $('apexInput').disabled = false;
+  $('apexInput').focus();
+}
+
+$('apexBtn').addEventListener('click', () => apexOpen(!$('apex').classList.contains('open')));
+$('apexClose').addEventListener('click', () => apexOpen(false));
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') apexOpen(false); });
+$('apexForm').addEventListener('submit', (e) => { e.preventDefault(); apexAsk($('apexInput').value); });
+document.querySelectorAll('#apexChips button').forEach((b) => b.addEventListener('click', () => apexAsk(b.textContent)));
 
 // ---------------------------------------------------------------- Session tab
 // Every lap of one recording: summary, lap-time chart, where the time is, and the lap table.

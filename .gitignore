@@ -5,3 +5,9 @@ cache/
 .DS_Store
 .ipynb_checkpoints/
 __pycache__/
+
+# private: logo/branding and Apex's notes stay on this Mac only
+brand/
+03_ps5_telemetry/dashboard/static/brand/
+03_ps5_telemetry/dashboard/apex_notes.txt
+_to_delete/

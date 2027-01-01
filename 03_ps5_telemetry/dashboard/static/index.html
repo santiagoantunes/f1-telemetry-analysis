@@ -8,12 +8,12 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
   <header class="topbar">
     <div class="title">
-      <img class="logo" src="brand/mark.svg" alt="RaceIQ" width="64" height="34">
+      <img class="logo" src="brand/mark.svg" alt="" width="64" height="34" onerror="this.remove()">   <!-- brand/ is private (not on GitHub): no logo, no broken image -->
       <div>
         <small><b>Race<em>IQ</em></b> · Telemetry</small>
         <h1 id="track">Waiting for data</h1>
@@ -27,6 +27,7 @@
       <button class="tab" data-tab="session">Session</button>
     </nav>
     <div class="status">
+      <button class="apex-btn" id="apexBtn">Ask Apex</button>
       <span class="conn" id="conn"><i></i><span>Connecting</span></span>
       <div class="theme">
         <button class="theme-btn" id="themeBtn" aria-label="Team colour"><span class="swatch"></span></button>
@@ -358,6 +359,26 @@
     </section>
   </main>
 
-  <script src="app.js?v=4"></script>
+  <!-- ================================ APEX ================================ -->
+  <aside class="apex" id="apex">
+    <div class="apex-head">
+      <div><h2>Apex</h2><small>The game, your driving, real F1</small></div>
+      <button class="apex-close" id="apexClose" aria-label="Close">×</button>
+    </div>
+    <ul class="apex-msgs" id="apexMsgs">
+      <li class="bot">Hi, I'm Apex. Ask me what a setup term means, how your session is going, or about real F1 results. Start a message with "remember" and I'll keep it for next time.</li>
+    </ul>
+    <div class="apex-chips" id="apexChips">
+      <button>What does on-throttle diff do?</button>
+      <button>Where am I losing the most time?</button>
+      <button>Who was on pole at Miami in 2026?</button>
+    </div>
+    <form class="apex-form" id="apexForm">
+      <input id="apexInput" placeholder="Ask, or start with &quot;remember&quot; to save a note" autocomplete="off" maxlength="500">
+      <button class="primary">Ask</button>
+    </form>
+  </aside>
+
+  <script src="app.js?v=7"></script>
 </body>
 </html>

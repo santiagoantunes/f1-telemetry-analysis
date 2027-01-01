@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, '02_track_guide'))
 import ps5_analysis as pa                             # noqa: E402
 import recorder                                       # noqa: E402
 import briefing                                       # noqa: E402  (setup + strategy knowledge)
+import apex                                           # noqa: E402  (Apex: questions and answers)
 
 HTTP_PORT = 8000
 SEND_RATE = 30                                        # updates per second sent to the browser
@@ -415,6 +416,7 @@ class Live:
             payload['session_best'] = self.session_best
             payload['ref_version'] = self.ref.version
             payload['ghost_version'] = GHOST.version
+            payload['replay'] = REPLAY          # lets the page say Replay instead of Live
             return self.version, payload
 
 
@@ -427,6 +429,7 @@ RECORDER = None
 # ---------------------------------------------------------------- Session tab
 
 SESSION_FILE = None        # the recording being made (live) or played back (replay)
+REPLAY = False             # True when started with --replay
 SESSION_CACHE = {}         # (path, last change) -> result, so opening the tab again is instant
 
 
@@ -572,6 +575,27 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({'ok': False, 'message': str(e) or type(e).__name__})
         return super().do_GET()                                       # files from static/
 
+    def do_POST(self):
+        if self.path != '/api/apex':
+            return self.send_error(404)
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+            question = str(body.get('question', '')).strip()[:500]
+            if not question:
+                return self.send_json({'answer': 'Ask me something.'})
+            _, live = LIVE.snapshot()
+            sess = None
+            if SESSION_FILE and os.path.exists(SESSION_FILE):
+                try:
+                    sess = build_session(SESSION_FILE)
+                except Exception:
+                    pass                                              # no complete lap yet: answer without it
+            out = apex.ask(question, live=apex.live_summary(live, GHOST.info),
+                           session=apex.session_summary(sess, pa.fmt_time), history=body.get('history') or [])
+            return self.send_json(out)
+        except Exception as e:
+            return self.send_json({'answer': f'Something went wrong: {e}', 'used': []})
+
     def send_json(self, obj):
         body = json.dumps(obj).encode()
         self.send_response(200)
@@ -641,8 +665,9 @@ def main():
     except ImportError:
         print('FastF1 not installed: real-driver ghosts are off (your best lap still works).')
 
-    global SESSION_FILE
+    global SESSION_FILE, REPLAY
     SESSION_FILE = args.replay
+    REPLAY = bool(args.replay)
     if args.replay:
         source = threading.Thread(target=replay_source, args=(args.replay, args.speed, args.from_lap), daemon=True)
     else:
