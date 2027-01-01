@@ -1,0 +1,734 @@
+// F1 25 live dashboard: receives samples from server.py and draws them.
+
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const C = {
+  accent: css('--accent'), green: css('--green'), yellow: css('--yellow'), red: css('--red'),
+  orange: css('--orange'), cold: css('--cold'), purple: css('--purple'), muted: css('--muted'), faint: css('--faint'),
+};
+const STATE_COLOR = { full: C.green, lift: C.yellow, brake: C.red };
+
+// '#00d2be' + 0.3 -> 'rgba(0, 210, 190, 0.3)'
+function rgba(hex, a) {
+  const n = parseInt(hex.replace('#', ''), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+// ---------------------------------------------------------------- state
+let ref = null, refVersion = -1;   // your best lap at this track, from earlier sessions
+let sample = null;                 // newest sample from the game
+let lapNum = null, sectorNow = 1;
+let trail = [];                    // this lap on the map: {d, x, y, s}   (s = full / lift / brake)
+let trace = [];                    // this lap over distance: {d, v, t, b, delta}
+let splits = [];                   // lap time when S2 and S3 started, and at the line
+let sectorClass = [];              // colour of each finished sector, frozen when it's done
+let bestSector = [null, null, null];
+let ghost = null, ghostVersion = -1;      // the lap you race against (your best, or a real driver)
+let ghostOnLive = true;                   // show the ghost on the Live tab's map too
+let cornersDone = new Set();              // corners already compared on this lap
+let cornerRows = [];                      // this lap's corner-by-corner results
+let coachFeed = [];                       // newest coach messages first
+let dirty = true;
+
+// ---------------------------------------------------------------- team colours (names only, no logos)
+const TEAMS = [                    // official 2026 team colours, as FastF1 reports them
+  { name: 'Default', color: '#00d2be', drivers: '' },
+  { name: 'Mercedes', color: '#00D7B6', drivers: 'RUS · ANT' },
+  { name: 'Ferrari', color: '#ED1131', drivers: 'LEC · HAM' },
+  { name: 'McLaren', color: '#F47600', drivers: 'NOR · PIA' },
+  { name: 'Red Bull', color: '#4781D7', drivers: 'VER · HAD' },
+  { name: 'Aston Martin', color: '#229971', drivers: 'ALO · STR' },
+  { name: 'Williams', color: '#1868DB', drivers: 'ALB · SAI' },
+  { name: 'Alpine', color: '#00A1E8', drivers: 'GAS · COL' },
+  { name: 'Racing Bulls', color: '#6C98FF', drivers: 'LAW · LIN' },
+  { name: 'Audi', color: '#F50537', drivers: 'HUL · BOR' },
+  { name: 'Haas', color: '#9C9FA2', drivers: 'OCO · BEA' },
+  { name: 'Cadillac', color: '#909090', drivers: 'PER · BOT' },
+];
+
+function setTheme(team) {
+  document.documentElement.style.setProperty('--accent', team.color);
+  C.accent = team.color;
+  try { localStorage.setItem('theme', team.name); } catch (e) { /* private mode: don't remember */ }
+  document.querySelectorAll('.theme-item').forEach((el) => el.classList.toggle('active', el.dataset.name === team.name));
+  invalidateMaps(); dirty = true;
+}
+
+TEAMS.forEach((team) => {
+  const item = document.createElement('button');
+  item.className = 'theme-item';
+  item.dataset.name = team.name;
+  item.style.setProperty('--c', team.color);
+  item.innerHTML = `<i></i><span>${team.name}</span><small>${team.drivers}</small>`;
+  item.addEventListener('click', () => { setTheme(team); $('themeMenu').classList.remove('open'); });
+  $('themeMenu').appendChild(item);
+});
+$('themeBtn').addEventListener('click', (e) => { e.stopPropagation(); $('themeMenu').classList.toggle('open'); });
+document.addEventListener('click', (e) => { if (!$('themeMenu').contains(e.target)) $('themeMenu').classList.remove('open'); });
+
+// ---------------------------------------------------------------- tabs
+document.querySelectorAll('.tab').forEach((btn) => btn.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('.tabpanel').forEach((p) => p.classList.toggle('active', p.id === `tab-${btn.dataset.tab}`));
+  invalidateMaps(); dirty = true;
+}));
+window.addEventListener('resize', () => { invalidateMaps(); dirty = true; });
+
+// ---------------------------------------------------------------- server connection
+function connect() {
+  const es = new EventSource('/stream');             // Server-Sent Events: the server pushes, we listen
+  es.onopen = () => setConnection(true);
+  es.onerror = () => setConnection(false);           // the browser reconnects by itself
+  es.onmessage = (e) => onSample(JSON.parse(e.data));
+}
+
+function setConnection(on) {
+  const state = !on ? 'off' : sample ? 'on' : 'wait';
+  $('conn').className = `conn ${state}`;
+  $('conn').querySelector('span').textContent = { on: 'Live', wait: 'No data yet', off: 'Offline' }[state];
+}
+
+async function loadReference(version) {
+  refVersion = version;
+  ref = await (await fetch('/api/reference')).json();
+  $('refNote').textContent = ref.available ? `Reference · lap ${ref.lap} · ${fmt(ref.lap_time)}` : 'No reference lap yet';
+  $('refTime').textContent = ref.available ? fmt(ref.lap_time) : '–';
+  invalidateMaps(); dirty = true;
+}
+
+function drivingState(s) {
+  if (s.brake > 0.1) return 'brake';
+  return s.throttle >= 0.95 ? 'full' : 'lift';
+}
+
+function onSample(s) {
+  if (s.ref_version !== refVersion) loadReference(s.ref_version);
+  if (s.ghost_version !== ghostVersion) loadGhost(s.ghost_version);
+  const first = !sample;
+
+  if (s.lap !== lapNum) {                              // a new lap started
+    if (lapNum !== null && s.last_lap_s) { splits[2] = s.last_lap_s; finishSector(2); }
+    trail = []; trace = []; lapNum = s.lap; sectorNow = s.sector;
+    cornersDone = new Set(); cornerRows = []; renderCornerTable();
+    if (s.lap_distance < 100) { splits = []; sectorClass = []; }
+  }
+  if (s.sector > sectorNow && sample) {                // crossed into S2 or S3
+    splits[s.sector - 2] = sample.lap_time_s;
+    finishSector(s.sector - 2);
+  }
+  sectorNow = s.sector;
+
+  // flashback: the distance jumped back, so drop what was erased
+  while (trace.length && trace[trace.length - 1].d > s.lap_distance + 1) trace.pop();
+  while (trail.length && trail[trail.length - 1].d > s.lap_distance + 1) trail.pop();
+
+  if (s.lap_distance >= 0) {
+    const last = trace[trace.length - 1];
+    if (!last || s.lap_distance - last.d >= 2) {       // one point every 2 m is smooth and light
+      trace.push({ d: s.lap_distance, v: s.speed, t: s.throttle, b: s.brake, delta: s.delta, lt: s.lap_time_s, g: s.gear });
+      trail.push({ d: s.lap_distance, x: s.x, y: -s.z, s: drivingState(s) });
+    }
+  }
+  sample = s;
+  if (first) setConnection(true);
+  checkCorners(s);
+  dirty = true;
+}
+
+// F1 TV colours: purple = best ever (beats your session best AND the reference),
+// green = faster than the reference, yellow = slower
+function finishSector(i) {
+  if (splits[i] == null || (i && splits[i - 1] == null)) return;
+  const mine = splits[i] - (i ? splits[i - 1] : 0);
+  const theirs = ref && ref.available ? ref.sectors[i] - (i ? ref.sectors[i - 1] : 0) : null;
+  const best = bestSector[i];
+  if (theirs != null && mine <= theirs && (best == null || mine <= best)) sectorClass[i] = 's-purple';
+  else if (theirs != null && mine <= theirs) sectorClass[i] = 's-green';
+  else sectorClass[i] = 's-yellow';
+  if (best == null || mine < best) bestSector[i] = mine;
+}
+
+// ---------------------------------------------------------------- helpers
+function fmt(sec) {
+  if (sec == null || isNaN(sec)) return '–';
+  const m = Math.floor(sec / 60);
+  return `${m}:${(sec - m * 60).toFixed(3).padStart(6, '0')}`;
+}
+const signed = (d) => `${d > 0 ? '+' : d < 0 ? '−' : ''}${Math.abs(d).toFixed(3)}`;
+
+function tyreColor(t) {                              // rough windows: cold, good, hot, overheating
+  if (t == null) return C.faint;
+  if (t < 75) return C.cold;
+  if (t < 100) return C.green;
+  if (t < 110) return C.orange;
+  return C.red;
+}
+
+function fit(canvas) {                               // sharp drawing on retina screens
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(1, Math.round(r.width * dpr)), H = Math.max(1, Math.round(r.height * dpr));
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, r.width, r.height);
+  return { ctx, w: r.width, h: r.height, dpr };
+}
+
+// ---------------------------------------------------------------- numbers
+const RING = 2 * Math.PI * 33;                         // circumference of the tyre rings
+
+function updateText(s) {
+  $('track').textContent = s.track && s.track !== 'unknown' ? s.track : 'Waiting for data';
+  $('session').textContent = `Lap ${s.lap}`;
+  $('lapNo').textContent = s.lap;
+  $('speed').textContent = Math.round(s.speed);
+  $('gear').textContent = s.gear === 0 ? 'N' : s.gear < 0 ? 'R' : s.gear;
+  $('rpm').textContent = Math.round(s.rpm).toLocaleString('en-US');
+  $('drs').classList.toggle('on', s.drs === 1);
+
+  const thr = Math.round(s.throttle * 100), brk = Math.round(s.brake * 100);
+  $('thr').style.width = `${thr}%`; $('thrTxt').textContent = `${thr}%`;
+  $('brk').style.width = `${brk}%`; $('brkTxt').textContent = `${brk}%`;
+  $('steer').style.left = `calc(${50 + s.steer * 50}% - 5px)`;
+  $('steerTxt').textContent = s.steer.toFixed(2);
+
+  // delta to the reference lap: negative = ahead
+  const d = s.delta, el = $('delta');
+  if (d == null) {
+    el.textContent = '–'; el.className = 'delta';
+    $('deltaSub').textContent = 'Starts once you have a valid lap at this track';
+  } else {
+    el.textContent = signed(d);
+    el.className = `delta ${Math.abs(d) < 0.0005 ? '' : d < 0 ? 'ahead' : 'behind'}`;
+    $('deltaSub').textContent = Math.abs(d) < 0.0005 ? 'Level with your reference lap'
+      : d < 0 ? 'Ahead of your reference lap' : 'Behind your reference lap';
+  }
+
+  $('cur').textContent = fmt(s.lap_time_s);
+  if (ref && ref.available && s.lap_distance >= 0) {
+    const pct = Math.min(100, Math.round((s.lap_distance / ref.length) * 100));
+    $('prog').style.width = `${pct}%`; $('progTxt').textContent = `${pct}%`;
+  }
+  $('invalid').classList.toggle('show', s.lap_invalid === 1);
+  $('last').textContent = fmt(s.last_lap_s);
+  $('best').textContent = fmt(s.session_best);
+
+  // sectors: my time and the difference to the reference lap's sector
+  const refSplits = ref && ref.available ? ref.sectors : null;
+  [0, 1, 2].forEach((i) => {
+    const box = $(`s${i + 1}`);
+    let cls = 'sector', time = '–', diff = '';
+    if (splits[i] != null && i < s.sector - 1 && (i === 0 || splits[i - 1] != null)) {
+      const mine = splits[i] - (i ? splits[i - 1] : 0);
+      time = mine.toFixed(3);
+      if (refSplits) {
+        diff = signed(mine - (refSplits[i] - (i ? refSplits[i - 1] : 0)));
+        cls += ` ${sectorClass[i] || ''}`;
+      }
+    } else if (i === s.sector - 1) {
+      cls += ' now';
+      const start = i ? splits[i - 1] : 0;            // unknown if you joined in the middle of a lap
+      if (start != null) time = (s.lap_time_s - start).toFixed(1);
+    }
+    box.className = cls;
+    box.querySelector('b').textContent = time;
+    box.querySelector('small').textContent = diff;
+  });
+
+  // tyre rings: how full the ring is = temperature between 40 and 130 °C. Game order: RL, RR, FL, FR
+  ['RL', 'RR', 'FL', 'FR'].forEach((pos, i) => {
+    const t = s[`tyre_temp_${pos.toLowerCase()}`];
+    const ring = $(`r${pos}`), fg = ring.querySelector('.fg');
+    const frac = t == null ? 0 : Math.min(1, Math.max(0, (t - 40) / 90));
+    fg.style.strokeDasharray = `${frac * RING} ${RING}`;
+    fg.style.stroke = tyreColor(t);
+    ring.querySelector('b').textContent = t == null ? '–' : `${t}°`;
+    ring.querySelector('.brake').textContent = s.brake_temps ? `Brake ${s.brake_temps[i]}°` : '';
+  });
+}
+
+// ---------------------------------------------------------------- rev gauge
+function drawGauge(s) {
+  const { ctx, w, h } = fit($('gauge'));
+  const cx = w / 2, cy = h * 0.47;
+  const r = Math.max(40, Math.min(w * 0.42, h * 0.44));
+  const start = 0.75 * Math.PI, sweep = 1.5 * Math.PI;   // 270°, open at the bottom
+  const frac = s ? Math.min(1, Math.max(0, (s.rpm - 4000) / (13500 - 4000))) : 0;
+  // keep the numbers centred in the arc, and the gear in the gap at the bottom, at any card size
+  // (the arc ends at 0.71 r below the centre, so the gear sits in the opening under it)
+  document.querySelector('.gauge-center').style.top = `${cy - r * 0.1}px`;
+  document.querySelector('.gear').style.top = `${cy + r * 0.86}px`;
+  $('speed').style.fontSize = `${Math.round(Math.min(64, r * 0.52))}px`;
+
+  ctx.lineCap = 'round';
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = '#212125';
+  ctx.beginPath(); ctx.arc(cx, cy, r, start, start + sweep); ctx.stroke();
+
+  // the filled part changes colour along the arc: green, then yellow, then red near the limiter
+  const color = (f) => (f < 0.62 ? C.green : f < 0.86 ? C.yellow : C.red);
+  const steps = 90;
+  ctx.lineCap = 'butt';
+  for (let k = 0; k < steps * frac; k++) {
+    const f0 = k / steps, f1 = Math.min(frac, (k + 1) / steps);
+    ctx.strokeStyle = color(f0);
+    ctx.beginPath(); ctx.arc(cx, cy, r, start + f0 * sweep, start + f1 * sweep + 0.004); ctx.stroke();
+  }
+  // small ticks every 1,000 rpm
+  ctx.strokeStyle = '#3a3a40'; ctx.lineWidth = 1.5;
+  for (let rpm = 4000; rpm <= 13000; rpm += 1000) {
+    const a = start + ((rpm - 4000) / 9500) * sweep;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * (r - 14), cy + Math.sin(a) * (r - 14));
+    ctx.lineTo(cx + Math.cos(a) * (r - 19), cy + Math.sin(a) * (r - 19));
+    ctx.stroke();
+  }
+}
+
+// ---------------------------------------------------------------- track maps (Live and Ghost tabs)
+const maps = {
+  live: { canvas: $('map'), layer: null, project: null, ghostTab: false },
+  ghost: { canvas: $('ghostMap'), layer: null, project: null, ghostTab: true },
+};
+function invalidateMaps() { Object.values(maps).forEach((m) => { m.layer = null; }); }
+const ghostReady = () => ghost && ghost.status === 'ready' && ref && ref.available;
+const ghostShown = (m) => ghostReady() && (m.ghostTab || ghostOnLive);
+
+// position on the reference lap's path at a distance into the lap (outline points are every 5 m)
+function posAt(d) {
+  const o = ref.outline, f = Math.min(o.length - 1.001, Math.max(0, d / 5)), i = Math.floor(f), k = f - i;
+  return [o[i][0] + (o[i + 1][0] - o[i][0]) * k, o[i][1] + (o[i + 1][1] - o[i][1]) * k];
+}
+
+function buildStaticLayer(m, w, h, dpr) {
+  const pts = ref && ref.available ? ref.outline.map(([x, y]) => ({ x, y })) : trail;
+  if (pts.length < 10) return null;
+  const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const pad = 34, scale = Math.min((w - 2 * pad) / (maxX - minX || 1), (h - 2 * pad) / (maxY - minY || 1));
+  const ox = (w - (maxX - minX) * scale) / 2, oy = (h - (maxY - minY) * scale) / 2;
+  const project = (x, y) => [ox + (x - minX) * scale, oy + (maxY - y) * scale];   // canvas y points down
+  m.project = project;
+
+  const layer = document.createElement('canvas');
+  layer.width = Math.round(w * dpr); layer.height = Math.round(h * dpr);
+  const ctx = layer.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const path = (list) => {
+    ctx.beginPath();
+    list.forEach((p, i) => { const [a, b] = project(p[0], p[1]); i ? ctx.lineTo(a, b) : ctx.moveTo(a, b); });
+  };
+  path(pts.map((p) => [p.x, p.y]));
+  if (ref && ref.available) ctx.closePath();
+  ctx.strokeStyle = '#232327'; ctx.lineWidth = 12; ctx.stroke();       // the track
+
+  // where the ghost braked: a hollow red outline around that part of the track
+  if (ghostShown(m)) {
+    let i = 0;
+    while (i < ghost.brake.length) {
+      if (ghost.brake[i] <= 0.1) { i++; continue; }
+      const run = [];
+      while (i < ghost.brake.length && ghost.brake[i] > 0.1) { run.push(ref.outline[Math.min(i, ref.outline.length - 1)]); i++; }
+      if (run.length < 2) continue;
+      path(run); ctx.strokeStyle = 'rgba(239, 75, 75, 0.9)'; ctx.lineWidth = 13; ctx.stroke();
+      path(run); ctx.strokeStyle = '#18181b'; ctx.lineWidth = 9.5; ctx.stroke();
+    }
+  }
+  path(pts.map((p) => [p.x, p.y]));
+  if (ref && ref.available) ctx.closePath();
+  ctx.strokeStyle = '#303036'; ctx.lineWidth = 1; ctx.stroke();        // centre line
+
+  if (ref && ref.available) {
+    const tick = (d, color, width, label) => {
+      const [x, y] = posAt(d), [x2, y2] = posAt(d + 10);
+      const [a, b] = project(x, y), [a2, b2] = project(x2, y2);
+      const n = Math.atan2(b2 - b, a2 - a) + Math.PI / 2;               // perpendicular to the track
+      ctx.strokeStyle = color; ctx.lineWidth = width;
+      ctx.beginPath(); ctx.moveTo(a - Math.cos(n) * 10, b - Math.sin(n) * 10); ctx.lineTo(a + Math.cos(n) * 10, b + Math.sin(n) * 10); ctx.stroke();
+      if (label) {
+        ctx.fillStyle = C.muted; ctx.font = '500 10px Inter, sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText(label, a + Math.cos(n) * 22, b + Math.sin(n) * 22 + 3);
+      }
+    };
+    tick(0, '#f2f2f3', 2.5, 'Start');
+    tick(ref.sector_d[0], '#55555c', 1.5, 'S2');
+    tick(ref.sector_d[1], '#55555c', 1.5, 'S3');
+    ctx.font = '500 11px Inter, sans-serif'; ctx.fillStyle = C.muted; ctx.textAlign = 'center';
+    ref.corners.forEach((c) => { const [a, b] = project(c.x, c.y); ctx.fillText(c.n, a + 16, b - 14); });
+  }
+  return layer;
+}
+
+function drawMap(m) {
+  const { ctx, w, h, dpr } = fit(m.canvas);
+  // without a reference lap the track comes from this lap's path, so keep rebuilding it
+  if (!m.layer || !(ref && ref.available)) m.layer = buildStaticLayer(m, w, h, dpr);
+  if (!m.layer) {
+    ctx.fillStyle = C.muted; ctx.font = '400 14px Inter, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('The track appears when data arrives', w / 2, h / 2);
+    return;
+  }
+  ctx.drawImage(m.layer, 0, 0, w, h);
+  const P = m.project;
+
+  // this lap, one path per colour so it stays light
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = 3.5;
+  let i = 1;
+  while (i < trail.length) {
+    const st = trail[i].s;
+    ctx.strokeStyle = STATE_COLOR[st];
+    ctx.beginPath(); ctx.moveTo(...P(trail[i - 1].x, trail[i - 1].y));
+    while (i < trail.length && trail[i].s === st) { ctx.lineTo(...P(trail[i].x, trail[i].y)); i++; }
+    ctx.stroke();
+  }
+
+  // the ghost: an outlined ring with its name, where it was at this same lap time
+  if (ghostShown(m) && sample && sample.lap_distance >= 0) {
+    const [a, b] = P(...posAt(ghostDistAt(sample.lap_time_s)));
+    ctx.fillStyle = 'rgba(10, 10, 11, 0.75)'; ctx.beginPath(); ctx.arc(a, b, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#e9e9ec'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(a, b, 8, 0, Math.PI * 2); ctx.stroke();
+    ctx.font = '600 11px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#e9e9ec';
+    ctx.fillText(ghost.label, a, b - 15);
+  }
+  // you
+  if (sample) {
+    const [a, b] = P(sample.x, -sample.z);
+    ctx.fillStyle = rgba(C.accent, 0.18); ctx.beginPath(); ctx.arc(a, b, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = C.accent; ctx.beginPath(); ctx.arc(a, b, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#f2f2f3'; ctx.lineWidth = 2; ctx.stroke();
+  }
+}
+
+// ---------------------------------------------------------------- ghost
+const interp = (x, xs, ys) => {                      // like np.interp, for sorted xs
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[xs.length - 1]) return ys[ys.length - 1];
+  let lo = 0, hi = xs.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; xs[mid] <= x ? (lo = mid) : (hi = mid); }
+  return ys[lo] + ((ys[hi] - ys[lo]) * (x - xs[lo])) / (xs[hi] - xs[lo]);
+};
+const ghostTimeAt = (d) => interp(d, ghost.dist, ghost.lap_time_s);   // ghost's lap time at a distance
+const ghostDistAt = (t) => interp(t, ghost.lap_time_s, ghost.dist);   // ghost's distance at a lap time
+
+async function loadGhost(version) {
+  ghostVersion = version;
+  ghost = await (await fetch('/api/ghost')).json();
+  const st = $('gStatus');
+  st.className = `meta ${ghost.status}`;
+  st.textContent = { idle: 'Off', loading: 'Loading…', ready: 'Ready', error: 'Error' }[ghost.status] || ghost.status;
+  document.querySelectorAll('#gType button').forEach((b) => b.classList.toggle('active', b.dataset.type === ghost.type));
+  $('realFields').hidden = ghost.type !== 'real';
+  $('gLoad').disabled = ghost.status === 'loading';
+  $('gName').textContent = ghost.status !== 'ready' ? 'ghost' : ghost.type === 'best' ? 'your best lap' : ghost.label;
+  $('gTitle').textContent = ghost.status === 'ready' ? ghost.title : ghost.message || 'Choose a ghost to race';
+  $('ghostToggle').hidden = ghost.status !== 'ready';
+  $('ghostToggle').textContent = `Ghost · ${ghost.label || ''}`;
+  $('ghostToggle').classList.toggle('on', ghostOnLive);
+  document.querySelector('.ghost-key').hidden = !(ghost.status === 'ready' && ghostOnLive);
+  $('coachLive').hidden = true;
+  invalidateMaps(); dirty = true;
+}
+
+function requestGhost(type) {
+  const q = new URLSearchParams({ type, driver: $('gDriver').value || 'ANT', year: $('gYear').value, session: $('gSession').value });
+  fetch(`/api/ghost/set?${q}`);                      // the stream tells us when it's ready
+}
+document.querySelectorAll('#gType button').forEach((btn) => btn.addEventListener('click', () => {
+  document.querySelectorAll('#gType button').forEach((b) => b.classList.toggle('active', b === btn));
+  $('realFields').hidden = btn.dataset.type !== 'real';
+  if (btn.dataset.type === 'real') loadDrivers();
+  else requestGhost(btn.dataset.type);              // real waits for the Load button
+}));
+$('gLoad').addEventListener('click', () => requestGhost('real'));
+$('ghostToggle').addEventListener('click', () => {
+  ghostOnLive = !ghostOnLive;
+  $('ghostToggle').classList.toggle('on', ghostOnLive);
+  document.querySelector('.ghost-key').hidden = !ghostOnLive;
+  invalidateMaps(); dirty = true;
+});
+const FALLBACK_DRIVERS = TEAMS.slice(1).flatMap((t) => t.drivers.split(' · ').map((code) => ({ code, name: code, team: t.name })));
+let driversKey = null;
+
+function fillDrivers(list) {
+  const sel = $('gDriver'), keep = sel.value || 'ANT';
+  sel.innerHTML = '';
+  const teams = [...new Set(list.map((d) => d.team))];
+  teams.forEach((team) => {
+    const group = document.createElement('optgroup');
+    group.label = team;
+    list.filter((d) => d.team === team).forEach((d) => {
+      const o = document.createElement('option');
+      o.value = d.code; o.textContent = d.name === d.code ? d.code : `${d.code} · ${d.name}`;
+      group.appendChild(o);
+    });
+    sel.appendChild(group);
+  });
+  sel.value = list.some((d) => d.code === keep) ? keep : list[0].code;
+}
+
+async function loadDrivers() {
+  const key = `${$('gYear').value}|${$('gSession').value}|${ref && ref.track}`;
+  if (key === driversKey) return;
+  driversKey = key;
+  $('driverHint').textContent = 'Loading drivers…';
+  try {
+    const q = new URLSearchParams({ year: $('gYear').value, session: $('gSession').value });
+    const res = await (await fetch(`/api/drivers?${q}`)).json();
+    if (!res.ok) throw new Error(res.message);
+    fillDrivers(res.drivers);
+    $('driverHint').textContent = `${res.drivers.length} drivers in that session`;
+  } catch (e) {
+    fillDrivers(FALLBACK_DRIVERS);
+    $('driverHint').textContent = 'Showing the 2026 grid (couldn\'t load that session\'s drivers)';
+    driversKey = null;                                // try again next time
+  }
+}
+fillDrivers(FALLBACK_DRIVERS);
+$('gYear').addEventListener('change', loadDrivers);
+$('gSession').addEventListener('change', loadDrivers);
+
+// after each corner: compare your braking point, minimum speed, gear and time with the ghost's
+function checkCorners(s) {
+  if (!ghostReady() || !ref.corners.length || s.lap_distance < 0) return;
+  const cs = ref.corners;
+  // flashback: forget corners you haven't really finished any more
+  cornersDone.forEach((k) => { if (zoneEnd(k) > s.lap_distance) { cornersDone.delete(k); cornerRows = cornerRows.filter((r) => r.k !== k); } });
+  for (let k = 0; k < cs.length - 1; k++) {        // the last corner's zone ends at the line
+    if (cornersDone.has(k) || s.lap_distance < zoneEnd(k)) continue;
+    cornersDone.add(k);
+    const row = compareCorner(k);
+    if (row) { cornerRows.push(row); coach(row); }
+  }
+  renderCornerTable();
+}
+const zoneStart = (k) => (k === 0 ? 0 : (ref.corners[k - 1].d + ref.corners[k].d) / 2);
+const zoneEnd = (k) => (k === ref.corners.length - 1 ? ref.length : (ref.corners[k].d + ref.corners[k + 1].d) / 2);
+
+function compareCorner(k) {
+  const zs = zoneStart(k), ze = zoneEnd(k), apex = ref.corners[k].d;
+  const mine = trace.filter((p) => p.d >= zs && p.d <= ze);
+  if (mine.length < 5 || mine[0].d > zs + 30) return null;       // joined in the middle of this corner
+  const myBrakeP = mine.find((p) => p.d <= apex + 20 && p.b > 0.1);
+  const myMin = mine.reduce((a, p) => (p.v < a.v ? p : a));
+  const myT = (x) => interp(x, trace.map((p) => p.d), trace.map((p) => p.lt));
+
+  const idx = ghost.dist.map((d, i) => i).filter((i) => ghost.dist[i] >= zs && ghost.dist[i] <= ze);
+  const gBrakeI = idx.find((i) => ghost.dist[i] <= apex + 20 && ghost.brake[i] > 0.1);
+  const gMinI = idx.reduce((a, i) => (ghost.speed[i] < ghost.speed[a] ? i : a), idx[0]);
+
+  const dt = (myT(ze) - ghostTimeAt(ze)) - (myT(zs) - ghostTimeAt(zs));   // time you lost (+) or gained (−) here
+  return {
+    k, n: ref.corners[k].n, dt,
+    myBrake: myBrakeP ? Math.round(myBrakeP.d) : null, gBrake: gBrakeI != null ? Math.round(ghost.dist[gBrakeI]) : null,
+    myMin: Math.round(myMin.v), gMin: Math.round(ghost.speed[gMinI]),
+    myGear: myMin.g, gGear: Math.round(ghost.gear[gMinI]),
+  };
+}
+
+let coachMode = 'detailed';
+try { coachMode = localStorage.getItem('coachMode') || 'detailed'; } catch (e) { /* ignore */ }
+
+function setCoachMode(mode) {
+  coachMode = mode;
+  try { localStorage.setItem('coachMode', mode); } catch (e) { /* ignore */ }
+  document.querySelectorAll('#coachMode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  renderCoach();
+}
+document.querySelectorAll('#coachMode button').forEach((b) => b.addEventListener('click', () => setCoachMode(b.dataset.mode)));
+
+const ORD = { 1: '1st', 2: '2nd', 3: '3rd' };
+const ord = (n) => ORD[n] || `${n}th`;
+const cap = (t) => t[0].toUpperCase() + t.slice(1);
+
+// "Detailed": the numbers
+function detailedText(r, who) {
+  const parts = [];
+  if (r.myBrake != null && r.gBrake != null) {
+    const diff = r.myBrake - r.gBrake;               // + = you braked later
+    if (diff > 8) parts.push(`braked ${diff} m later than ${who}`);
+    else if (diff < -8) parts.push(`braked ${-diff} m earlier than ${who}`);
+  } else if (r.gBrake != null) parts.push(`${who} braked here and you didn't`);
+  else if (r.myBrake != null) parts.push(`${who} didn't brake here`);
+  const dv = r.myMin - r.gMin;
+  if (Math.abs(dv) >= 3) parts.push(`${Math.abs(dv)} km/h ${dv > 0 ? 'faster' : 'slower'} at the apex`);
+  if (r.myGear !== r.gGear) parts.push(`gear ${r.myGear} vs ${r.gGear}`);
+  return cap(parts.length ? parts.join(', ') : `matched ${who}`);
+}
+
+// "Simple": what happened and what to do, in plain words
+function simpleText(r, who) {
+  const later = r.myBrake != null && r.gBrake != null ? r.myBrake - r.gBrake : null;   // + = you braked later
+  const dv = r.myMin - r.gMin;                                                       // + = you were faster
+  let t;
+  if (later == null) {
+    if (r.gBrake != null) {
+      t = `${cap(who)} braked here and you didn't.`;
+      t += dv < -3 ? ' You still came out slower, so a short tap of the brake could give you a cleaner corner.'
+        : dv > 3 ? ' You kept more speed: fast, as long as you stay on the track.' : '';
+    } else if (r.myBrake != null) {
+      t = `You braked here but ${who} didn't. Try just lifting off the throttle instead.`;
+    } else {
+      t = dv < -3 ? `You were ${Math.abs(dv)} km/h slower than ${who} here. Try to keep more speed and get back on the throttle earlier.`
+        : dv > 3 ? `You carried more speed through here than ${who}. Nice.` : `Same speed as ${who} here.`;
+    }
+  } else if (later > 8 && dv < -3) {
+    t = 'You braked too late, so you had to slow down a lot more. Brake a little earlier and you\'ll get through the corner faster.';
+  } else if (later > 8) {
+    t = `You braked later than ${who} and still kept your speed. Great corner.`;
+  } else if (later < -8 && dv > 3) {
+    t = 'Braking earlier paid off: you carried more speed through the corner.';
+  } else if (later < -8) {
+    t = `You braked earlier than ${who} and didn't get any speed back for it. Try braking a little later.`;
+  } else if (dv < -3) {
+    t = 'You braked in the right place but slowed down too much. Let go of the brake a bit sooner.';
+  } else if (dv > 3) {
+    t = `Same braking point as ${who}, and more speed through the corner. Good.`;
+  } else {
+    t = `You matched ${who} here.`;
+  }
+  if (r.myGear < r.gGear) t += ` You dropped to ${ord(r.myGear)} gear where ${who} used ${ord(r.gGear)}: that usually means you slowed down too much.`;
+  if (r.dt > 0.02) t += ` That cost you ${r.dt.toFixed(2)} s.`;
+  else if (r.dt < -0.02) t += ` That won you ${Math.abs(r.dt).toFixed(2)} s.`;
+  return t;
+}
+
+function coach(r) {
+  coachFeed.unshift({ ...r, who: ghost.type === 'best' ? 'your best lap' : ghost.label });
+  coachFeed = coachFeed.slice(0, 40);
+  renderCoach();
+}
+
+function renderCoach() {
+  if (!coachFeed.length) return;
+  const text = (c) => (coachMode === 'simple' ? simpleText(c, c.who) : detailedText(c, c.who));
+  $('coach').innerHTML = coachFeed.map((c) =>
+    `<li><span class="c">C${c.n}</span><span>${text(c)}</span><span class="t ${c.dt <= 0 ? 'gain' : 'loss'}">${signed(c.dt)}</span></li>`).join('');
+  const r = coachFeed[0];
+  $('coachLive').hidden = !ghostOnLive;
+  $('coachLive').innerHTML = `<b>C${r.n}</b>${text(r)} · <span class="t ${r.dt <= 0 ? 'gain' : 'loss'}">${signed(r.dt)}</span>`;
+}
+
+function renderCornerTable() {
+  if (!cornerRows.length) {
+    $('cornerRows').innerHTML = `<tr class="empty"><td colspan="5">${ghostReady() ? 'Drive a corner to compare.' : 'Drive a corner with a ghost loaded.'}</td></tr>`;
+    return;
+  }
+  const v = (a, b, unit = '') => `${a ?? '–'}${a != null ? unit : ''} <em>/ ${b ?? '–'}${b != null ? unit : ''}</em>`;
+  $('cornerRows').innerHTML = cornerRows.map((r) => `<tr><td>C${r.n}</td><td>${v(r.myBrake, r.gBrake, ' m')}</td>
+    <td>${v(r.myMin, r.gMin, ' km/h')}</td><td>${v(r.myGear, r.gGear)}</td>
+    <td class="t ${r.dt <= 0 ? 'gain' : 'loss'}">${signed(r.dt)}</td></tr>`).join('');
+}
+
+function updateGhostGap(s) {
+  const el = $('gGap');
+  if (!ghostReady() || s.lap_distance < 0) { el.textContent = '–'; el.className = 'delta'; return; }
+  const gap = s.lap_time_s - ghostTimeAt(s.lap_distance);
+  el.textContent = signed(gap);
+  el.className = `delta ${Math.abs(gap) < 0.0005 ? '' : gap < 0 ? 'ahead' : 'behind'}`;
+  const who = ghost.type === 'best' ? 'your best lap' : ghost.label;
+  $('gGapSub').textContent = gap < 0 ? `Ahead of ${who}` : `Behind ${who}`;
+}
+
+// ---------------------------------------------------------------- speed trace
+function drawTrace() {
+  const { ctx, w, h } = fit($('trace'));
+  const L = 32, R = 6, T = 6, strip = 5, gap = 8, B = 22 + 2 * (strip + gap);
+  const length = ref && ref.available ? ref.length : Math.max(1000, trace.length ? trace[trace.length - 1].d : 0);
+  const X = (d) => L + (d / length) * (w - L - R);
+  const bottom = h - B, Y = (v) => T + (1 - v / 360) * (bottom - T);
+
+  ctx.font = '400 10px Inter, sans-serif'; ctx.fillStyle = C.faint; ctx.lineWidth = 1;
+  [100, 200, 300].forEach((v) => {
+    ctx.strokeStyle = '#1d1d21'; ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(w - R, Y(v)); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.fillText(v, L - 8, Y(v) + 3);
+  });
+  if (ref && ref.available) {
+    ctx.textAlign = 'center'; ctx.fillStyle = C.muted;
+    ref.corners.forEach((c) => ctx.fillText(c.n, X(c.d), h - 6));
+    ctx.strokeStyle = '#7d7d85'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ref.dist.forEach((d, i) => (i ? ctx.lineTo(X(d), Y(ref.speed[i])) : ctx.moveTo(X(d), Y(ref.speed[i]))));
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  if (trace.length > 1) {
+    const grad = ctx.createLinearGradient(0, T, 0, bottom);
+    grad.addColorStop(0, rgba(C.accent, 0.12)); grad.addColorStop(1, rgba(C.accent, 0));
+    ctx.beginPath(); ctx.moveTo(X(trace[0].d), bottom);
+    trace.forEach((p) => ctx.lineTo(X(p.d), Y(p.v)));
+    ctx.lineTo(X(trace[trace.length - 1].d), bottom); ctx.closePath(); ctx.fillStyle = grad; ctx.fill();
+    ctx.strokeStyle = C.accent; ctx.lineWidth = 1.6;
+    ctx.beginPath(); trace.forEach((p, i) => (i ? ctx.lineTo(X(p.d), Y(p.v)) : ctx.moveTo(X(p.d), Y(p.v)))); ctx.stroke();
+  }
+  // throttle and brake strips
+  const s1 = bottom + gap, s2 = s1 + strip + gap;
+  ctx.fillStyle = '#1d1d21'; ctx.fillRect(L, s1, w - L - R, strip); ctx.fillRect(L, s2, w - L - R, strip);
+  ctx.textAlign = 'right'; ctx.fillStyle = C.faint; ctx.font = '500 9px Inter, sans-serif';
+  ctx.fillText('THR', L - 8, s1 + 5); ctx.fillText('BRK', L - 8, s2 + 5);
+  for (let i = 1; i < trace.length; i++) {
+    const x0 = X(trace[i - 1].d), x1 = X(trace[i].d) + 0.5;
+    ctx.globalAlpha = trace[i].t; ctx.fillStyle = C.green; ctx.fillRect(x0, s1, x1 - x0, strip);
+    ctx.globalAlpha = trace[i].b; ctx.fillStyle = C.red; ctx.fillRect(x0, s2, x1 - x0, strip);
+  }
+  ctx.globalAlpha = 1;
+  if (sample && sample.lap_distance >= 0) {
+    const x = X(sample.lap_distance);
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, s2 + strip); ctx.stroke();
+    ctx.fillStyle = '#f2f2f3'; ctx.beginPath(); ctx.arc(x, Y(sample.speed), 3.5, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+// ---------------------------------------------------------------- delta over the lap
+function drawDeltaChart() {
+  const { ctx, w, h } = fit($('deltaChart'));
+  // smoothing (average of 15 points, about 30 m): in slow corners a few metres of difference in where
+  // each lap measures its distance shows up as a fake spike of several tenths
+  const raw = trace.filter((p) => p.delta != null);
+  const pts = raw.map((p, i) => {
+    const win = raw.slice(Math.max(0, i - 7), i + 8);
+    return { d: p.d, delta: win.reduce((a, q) => a + q.delta, 0) / win.length };
+  });
+  const length = ref && ref.available ? ref.length : 5000;
+  const maxAbs = Math.max(0.5, ...pts.map((p) => Math.abs(p.delta)));
+  const X = (d) => (d / length) * w;
+  const mid = h / 2, Y = (v) => mid - (v / maxAbs) * (h / 2 - 14);   // ahead (negative) is drawn up
+
+  ctx.font = '400 10px Inter, sans-serif'; ctx.fillStyle = C.faint; ctx.textAlign = 'left';
+  ctx.fillText(`${maxAbs.toFixed(1)} s ahead`, 0, 10);
+  ctx.fillText(`${maxAbs.toFixed(1)} s behind`, 0, h - 2);
+  ctx.strokeStyle = '#26262b'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+  if (pts.length < 2) return;
+
+  ['ahead', 'behind'].forEach((side) => {            // green above the line, red below
+    const col = side === 'ahead' ? C.green : C.red;
+    ctx.save();
+    ctx.beginPath(); side === 'ahead' ? ctx.rect(0, 0, w, mid) : ctx.rect(0, mid, w, h); ctx.clip();
+    ctx.beginPath(); ctx.moveTo(X(pts[0].d), mid);
+    pts.forEach((p) => ctx.lineTo(X(p.d), Y(-p.delta)));
+    ctx.lineTo(X(pts[pts.length - 1].d), mid); ctx.closePath();
+    ctx.fillStyle = rgba(col, 0.1); ctx.fill();
+    ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+    ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo(X(p.d), Y(-p.delta)) : ctx.moveTo(X(p.d), Y(-p.delta)))); ctx.stroke();
+    ctx.restore();
+  });
+}
+
+// ---------------------------------------------------------------- draw loop
+function frame() {
+  if (dirty) {
+    if (sample) updateText(sample);
+    if ($('tab-live').classList.contains('active')) { drawGauge(sample); drawMap(maps.live); drawTrace(); drawDeltaChart(); }
+    if ($('tab-ghost').classList.contains('active')) { if (sample) updateGhostGap(sample); drawMap(maps.ghost); }
+  }
+  dirty = false;
+  requestAnimationFrame(frame);                      // redraws only when something changed
+}
+
+setCoachMode(coachMode);
+let saved = null;
+try { saved = localStorage.getItem('theme'); } catch (e) { /* ignore */ }
+setTheme(TEAMS.find((t) => t.name === saved) || TEAMS[0]);
+connect();
+requestAnimationFrame(frame);

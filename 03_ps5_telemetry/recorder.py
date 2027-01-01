@@ -38,8 +38,10 @@ def fmt_time(ms):
 
 
 class Recorder:
-    def __init__(self, path):
+    def __init__(self, path, on_sample=None):
         self.path = path
+        self.on_sample = on_sample  # optional: a function that gets every sample (used by the dashboard)
+        self.last_lap_s = None
         self.file = None          # created when the first sample arrives
         self.writer = None
         self.rows = 0
@@ -83,6 +85,8 @@ class Recorder:
             invalid = data[off + 37]
             if self.last_lap_num is not None and lap_num > self.last_lap_num:
                 print(f'Lap {self.last_lap_num} finished: {fmt_time(last_ms)}')
+            if last_ms:
+                self.last_lap_s = last_ms / 1000
             self.last_lap_num = lap_num
             self.lap = (lap_num, sector, distance, current_ms / 1000, invalid)
 
@@ -91,9 +95,17 @@ class Recorder:
             speed, throttle, steer, brake, gear, rpm, drs = t[0], t[1], t[2], t[3], t[5], t[6], t[7]
             tyres = t[14:18]                                            # surface temps RL, RR, FL, FR
             lap_num, sector, distance, lap_time, invalid = self.lap
-            self.write([round(session_time, 3), frame, lap_num, sector, round(distance, 1), round(lap_time, 3), speed, round(throttle, 3),
-                        round(brake, 3), round(steer, 3), gear, rpm, drs,
-                        *(round(v, 1) for v in self.pos), *tyres, invalid, self.track])
+            row = [round(session_time, 3), frame, lap_num, sector, round(distance, 1),
+                   round(lap_time, 3), speed, round(throttle, 3),
+                   round(brake, 3), round(steer, 3), gear, rpm, drs,
+                   *(round(v, 1) for v in self.pos), *tyres, invalid, self.track]
+            self.write(row)
+            if self.on_sample:                                          # live dashboard
+                sample = dict(zip(COLUMNS, row))
+                sample.update(rev_pct=t[8], brake_temps=list(t[10:14]), tyre_inner=list(t[18:22]),
+                              engine_temp=t[22], tyre_pressure=[round(v, 1) for v in t[23:27]],
+                              last_lap_s=self.last_lap_s)
+                self.on_sample(sample)
 
     def write(self, row):
         if self.file is None:
