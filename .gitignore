@@ -11,3 +11,8 @@ brand/
 03_ps5_telemetry/dashboard/static/brand/
 03_ps5_telemetry/dashboard/apex_notes.txt
 _to_delete/
+# Piper voice: its own environment and voice files (60-110 MB each)
+.venv-voice/
+03_ps5_telemetry/dashboard/voices/
+# Live/Replay choice for this Mac
+03_ps5_telemetry/dashboard/mode.txt

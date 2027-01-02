@@ -32,6 +32,7 @@ import ps5_analysis as pa                             # noqa: E402
 import recorder                                       # noqa: E402
 import briefing                                       # noqa: E402  (setup + strategy knowledge)
 import apex                                           # noqa: E402  (Apex: questions and answers)
+import voice                                          # noqa: E402  (Delta's neural voice, Piper)
 
 HTTP_PORT = 8000
 SEND_RATE = 30                                        # updates per second sent to the browser
@@ -57,7 +58,15 @@ class Reference:
         self.loading = True
         threading.Thread(target=self._load, args=(track,), daemon=True).start()
 
+    def refresh(self):
+        """Same track, look again: after your first valid lap here, or a new best, mid-session."""
+        if self.track is None or self.loading:
+            return
+        self.loading = True
+        threading.Thread(target=self._load, args=(self.track,), daemon=True).start()
+
     def _load(self, track):
+        new_track = track != self.track
         best = None
         for path in pa.list_sessions():
             try:
@@ -97,14 +106,20 @@ class Reference:
                 'outline': np.round(np.column_stack([col['x'][every], -col['z'][every]]), 1).tolist(),
                 'dist': grid[every].tolist(),
                 'speed': np.round(col['speed'][every], 1).tolist(),
+                'throttle': np.round(col['throttle'][every], 2).tolist(),    # for the Inputs and Next corner widgets
+                'brake': np.round(col['brake'][every], 2).tolist(),
                 'sectors': sectors, 'sector_d': sector_d,
-                'corners': [{'n': k + 1, 'd': float(c), 'x': float(np.interp(c, grid, col['x'])),
-                             'y': float(-np.interp(c, grid, col['z']))} for k, c in enumerate(corners)],
+                'corners': [{'n': k + 1, 'label': label, 'd': float(c), 'x': float(np.interp(c, grid, col['x'])),
+                             'y': float(-np.interp(c, grid, col['z']))}
+                            for k, (c, label) in enumerate(zip(corners, turn_labels(track, corners, lap)))],
             }
             print(f'Reference: lap {n} ({pa.fmt_time(lap_time)}) from {file}')
         self.version += 1
         self.loading = False
-        GHOST.set({'type': 'none'})                   # a new track: the old ghost doesn't fit any more
+        if new_track:
+            GHOST.set({'type': 'none'})               # a new track: the old ghost doesn't fit any more
+        else:
+            GHOST.reload()                            # same track, new reference: line the ghost up on it again
 
     def delta(self, distance, lap_time):
         """Seconds ahead (-) or behind (+) the reference lap at this point of the track."""
@@ -127,6 +142,36 @@ TRACK_EVENTS = {
     'Miami': 'Miami Grand Prix', 'Las Vegas': 'Las Vegas Grand Prix', 'Qatar': 'Qatar Grand Prix',
 }
 
+_TURNS = {}    # track -> pa.official_turns(...) result, or None if FastF1 couldn't get it
+
+
+def official_turns(track):
+    """Official turns from FastF1 (newest season that has this track), downloaded once per track."""
+    if track not in _TURNS:
+        _TURNS[track] = None
+        event = TRACK_EVENTS.get(track)
+        for year in (2026, 2025, 2024):            # Imola, for example, isn't on the 2026 calendar
+            if not event:
+                break
+            try:
+                _TURNS[track] = pa.official_turns(year, event)
+                break
+            except Exception:
+                continue
+    return _TURNS[track]
+
+
+def turn_labels(track, distances, my_lap):
+    """
+    Name each detected corner after the official turn it sits on ('T4'); 'C1', 'C2'… if FastF1 isn't available.
+    The turns are lined up on your lap at the apexes (not just scaled by lap length, which was up to ~40 m off).
+    """
+    turns = official_turns(track)
+    if turns is None:
+        return [f'C{k + 1}' for k in range(len(distances))]
+    numbers, at = pa.turns_on_lap(turns, my_lap)
+    return [f'T{int(numbers[np.abs(at - d).argmin()])}' for d in distances]
+
 
 class Ghost:
     """
@@ -139,6 +184,7 @@ class Ghost:
         self.info = {'type': 'none', 'status': 'idle'}
         self.version = 0
         self.lock = threading.Lock()
+        self.params = {'type': 'none'}    # what was picked, so it can be lined up again on a new reference
 
     def publish(self, info):
         with self.lock:
@@ -146,6 +192,7 @@ class Ghost:
             self.version += 1
 
     def set(self, params):
+        self.params = dict(params)
         kind = params.get('type', 'none')
         if kind == 'none':
             return self.publish({'type': 'none', 'status': 'idle'})
@@ -155,6 +202,10 @@ class Ghost:
         self.publish({'type': kind, 'status': 'loading',
                       'message': 'Downloading and lining up the lap…' if kind == 'real' else 'Loading your best lap…'})
         threading.Thread(target=self._load, args=(kind, params), daemon=True).start()
+
+    def reload(self):
+        if self.params.get('type', 'none') != 'none':
+            self.set(self.params)
 
     def _load(self, kind, params):
         try:
@@ -402,10 +453,21 @@ class Live:
                 if prev['lap_invalid'] == 0 and s.get('last_lap_s'):
                     if self.session_best is None or s['last_lap_s'] < self.session_best:
                         self.session_best = s['last_lap_s']
+                    info = self.ref.info or {}
+                    if not info.get('available') or s['last_lap_s'] < info['lap_time'] - 0.0005:
+                        # first valid lap at this track, or a new best: use it as the reference
+                        # (3 s later, once the recording has saved the lap to disk)
+                        threading.Timer(3.0, self.ref.refresh).start()
             self.sample = s
             self.version += 1
         if s['track'] != 'unknown':
             self.ref.load_for(s['track'])
+
+    def reset(self):
+        """Forget the last sample and session best (a replay stopped)."""
+        with self.lock:
+            self.sample, self.session_best = None, None
+            self.version += 1
 
     def snapshot(self):
         with self.lock:
@@ -417,6 +479,7 @@ class Live:
             payload['ref_version'] = self.ref.version
             payload['ghost_version'] = GHOST.version
             payload['replay'] = REPLAY          # lets the page say Replay instead of Live
+            payload['mode'] = MODE
             return self.version, payload
 
 
@@ -429,7 +492,15 @@ RECORDER = None
 # ---------------------------------------------------------------- Session tab
 
 SESSION_FILE = None        # the recording being made (live) or played back (replay)
-REPLAY = False             # True when started with --replay
+REPLAY = False             # True while a replay is playing
+LIVE_FILE = None           # where live data from the game is recorded
+REPLAY_STOP = threading.Event()   # set = the current replay stops
+# Live = show and record the game. Replay = play recordings; the game is ignored and nothing is recorded.
+# Remembered across restarts, so playing for fun in Replay mode never starts a recording.
+MODE_FILE = os.path.join(HERE, 'mode.txt')
+BOOT = str(time.time())    # changes every time the server (re)starts: the page reloads itself to match
+LAST_PACKET = None
+STREAMS = 0                # pages connected right now         # the newest packet from the game: when, from which address, its UDP format (for the setup check)
 SESSION_CACHE = {}         # (path, last change) -> result, so opening the tab again is instant
 
 
@@ -468,6 +539,7 @@ def build_session(path):
         out['spread'] = float(valid['Time'].std()) if len(valid) > 1 else None
     if len(valid) > 1:                                          # consistency needs at least 2 clean laps
         cons = pa.consistency_table(df, laps=[int(n) for n in valid['Lap']])
+        cons['Corner'] = turn_labels(out['track'], cons['At (m)'].to_numpy(), pa.lap_data(df, out['best']['lap']))
         out['corners'] = cons.sort_values('Time to find (s)', ascending=False).head(5).to_dict('records')
     result = json_safe(out)
     SESSION_CACHE.clear()                                       # keep only the newest result
@@ -477,33 +549,115 @@ def build_session(path):
 
 # ---------------------------------------------------------------- data sources
 
-def udp_source(record_path):
-    """Live from the game. Same decoding as recorder.py, and it records at the same time."""
-    global RECORDER
-    rec = RECORDER = recorder.Recorder(record_path, on_sample=LIVE.update)
+def new_recording_path():
+    return os.path.join(pa.LAPS_FOLDER, datetime.now().strftime('session_%Y-%m-%d_%H-%M-%S.csv'))
+
+
+def read_mode():
+    try:
+        with open(MODE_FILE) as f:
+            return 'replay' if f.read().strip() == 'replay' else 'live'
+    except OSError:
+        return 'live'
+
+
+MODE = read_mode()
+
+
+def set_mode(mode):
+    """Switch between Live and Replay. Either way the screen starts clean."""
+    global MODE
+    MODE = mode
+    try:
+        with open(MODE_FILE, 'w') as f:
+            f.write(mode)
+    except OSError:
+        pass
+    stop_replay()                     # a replay that was playing stops, and the last sample is forgotten
+
+
+def udp_source():
+    """
+    Live from the game. Same decoding as recorder.py, and it records at the same time (only in Live mode).
+    The server can run for days, so every new game session (a new session ID in the packets) gets its own file.
+    """
+    global RECORDER, LIVE_FILE, SESSION_FILE, LAST_PACKET
+    rec = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(('', recorder.PORT))
+    try:
+        sock.bind(('', recorder.PORT))
+    except OSError:
+        print(f'Port {recorder.PORT} is busy (is recorder.py running?): live data is off, replays still work.')
+        return
     sock.settimeout(1.0)
-    print(f'Listening for the game on UDP port {recorder.PORT}. Recording to {record_path}')
+    print(f'Listening for the game on UDP port {recorder.PORT}. Recordings go to {pa.LAPS_FOLDER}')
+    session_uid = None
     try:
         while True:
             try:
-                data, _ = sock.recvfrom(2048)
+                data, addr = sock.recvfrom(2048)
             except socket.timeout:
                 continue
+            if len(data) >= 2:
+                LAST_PACKET = {'t': time.time(), 'from': addr[0], 'format': int.from_bytes(data[:2], 'little')}
+            if MODE != 'live':                                    # Replay mode: the game is ignored, nothing is recorded
+                if rec:
+                    rec.close()
+                    rec = RECORDER = None
+                continue
+            if len(data) < recorder.HEADER.size:
+                continue
+            uid = recorder.HEADER.unpack_from(data)[6]            # the game's session ID
+            new_session = uid and session_uid and uid != session_uid
+            if rec is None or new_session:                        # back in Live mode, or a new session in the game: a new file
+                if rec:
+                    rec.close()
+                LIVE_FILE = SESSION_FILE = new_recording_path()
+                rec = RECORDER = recorder.Recorder(LIVE_FILE, on_sample=live_sample)
+                print(f'Recording to {os.path.basename(LIVE_FILE)} (starts with the first data)')
+            if uid:
+                session_uid = uid
             rec.handle(data)
     finally:
-        rec.close()
+        if rec:
+            rec.close()
 
 
-def replay_source(path, speed, from_lap=1):
-    """Play a recording back at real speed, as if you were driving. Loops forever."""
+def live_sample(s):
+    """A sample from the game (only while in Live mode)."""
+    if MODE == 'live':
+        LIVE.update(s)
+
+
+def start_replay(path, speed=1.0, from_lap=1):
+    """Play a recording on the dashboard (stops the one that's playing)."""
+    global REPLAY, SESSION_FILE, REPLAY_STOP
+    if MODE != 'replay':
+        set_mode('replay')            # a replay puts the dashboard in Replay mode: the game can't interrupt it
+    REPLAY_STOP.set()
+    REPLAY_STOP = threading.Event()
+    REPLAY, SESSION_FILE = True, path
+    threading.Thread(target=replay_source, args=(path, speed, from_lap, REPLAY_STOP), daemon=True).start()
+
+
+def stop_replay():
+    global REPLAY, SESSION_FILE
+    REPLAY_STOP.set()
+    REPLAY, SESSION_FILE = False, LIVE_FILE
+    LIVE.reset()
+
+
+def replay_source(path, speed, from_lap=1, stop=None):
+    """Play a recording back at real speed, as if you were driving. Loops until stopped."""
+    stop = stop or threading.Event()
     df = pa.clean(pd.read_csv(path))
     df = df[df['lap'] >= from_lap]
-    print(f'Replaying {os.path.basename(path)} ({len(df)} samples) at {speed}x speed')
-    while True:
+    print(f'Replaying {os.path.basename(path)} from lap {from_lap} ({len(df)} samples) at {speed}x speed')
+    while not stop.is_set():
         prev_t, prev_lap, last_lap_s, prev_time = None, None, None, 0.0
         for row in df.to_dict('records'):
+            if stop.is_set():
+                return
             s = {k: (v.item() if hasattr(v, 'item') else v) for k, v in row.items()}
             s = {k: (None if isinstance(v, float) and v != v else v) for k, v in s.items()}   # empty cell (NaN) -> null, NaN isn't valid JSON
             if prev_lap is not None and s['lap'] > prev_lap:
@@ -511,8 +665,8 @@ def replay_source(path, speed, from_lap=1):
             prev_lap, prev_time = s['lap'], s['lap_time_s']
             s['last_lap_s'] = last_lap_s
             s['rev_pct'] = int(np.clip((s['rpm'] - 10500) / 2500 * 100, 0, 100))   # not recorded: estimate
-            if prev_t is not None:
-                time.sleep(min(max(s['session_time'] - prev_t, 0), 0.1) / speed)
+            if prev_t is not None and stop.wait(min(max(s['session_time'] - prev_t, 0), 0.1) / speed):
+                return                                                # stopped while waiting
             prev_t = s['session_time']
             LIVE.update(s)
 
@@ -552,6 +706,27 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(json_safe(out))
             except Exception as e:
                 return self.send_json({'error': str(e) or type(e).__name__})
+        if self.path.startswith('/api/replay/start'):                    # play a recording on the dashboard
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            path = next((p for p in pa.list_sessions() if os.path.basename(p) == q.get('file')), None)   # only files in laps/
+            if path is None:
+                return self.send_json({'ok': False, 'error': 'Recording not found.'})
+            start_replay(path, float(q.get('speed', 1)), int(q.get('from_lap', 1)))
+            return self.send_json({'ok': True})
+        if self.path.startswith('/api/mode'):                             # ?set=live or ?set=replay
+            want = parse_qs(urlparse(self.path).query).get('set', [''])[0]
+            if want in ('live', 'replay') and want != MODE:
+                set_mode(want)
+            game = None
+            if LAST_PACKET:                                           # is the PS5 sending? (the setup check on the Live tab)
+                game = {'seconds_ago': round(time.time() - LAST_PACKET['t'], 1), 'from': LAST_PACKET['from'],
+                        'format': LAST_PACKET['format']}
+            return self.send_json({'mode': MODE, 'replay': REPLAY, 'ip': lan_ip(), 'port': recorder.PORT, 'game': game, 'boot': BOOT})
+        if self.path.startswith('/api/replay/stop'):
+            stop_replay()
+            return self.send_json({'ok': True})
+        if self.path.startswith('/api/voice'):
+            return self.send_json(voice.info())
         if self.path.startswith('/api/sessions'):
             return self.send_json({'sessions': session_list()})
         if self.path.startswith('/api/session'):
@@ -576,6 +751,21 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()                                       # files from static/
 
     def do_POST(self):
+        if self.path == '/api/log':                                       # an error in the page, into this log so it can be fixed
+            text = self.rfile.read(min(int(self.headers.get('Content-Length', 0)), 4000)).decode('utf-8', 'replace')
+            print(f'Page error: {text}', flush=True)
+            return self.send_json({'ok': True})
+        if self.path == '/api/say':                                       # Delta's line as audio (Piper)
+            try:
+                text = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}').get('text', '')
+                audio = voice.wav(str(text)[:300])
+            except Exception as e:
+                return self.send_json({'error': str(e) or type(e).__name__})   # the page falls back to the Mac voice
+            self.send_response(200)
+            self.send_header('Content-Type', 'audio/wav')
+            self.send_header('Content-Length', str(len(audio)))
+            self.end_headers()
+            return self.wfile.write(audio)
         if self.path != '/api/apex':
             return self.send_error(404)
         try:
@@ -610,6 +800,9 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
         self.end_headers()
+        global STREAMS
+        STREAMS += 1
+        print(f'Page connected from {self.client_address[0]} ({STREAMS} open)', flush=True)
         last, last_send = -1, 0.0
         try:
             while True:
@@ -624,11 +817,42 @@ class Handler(SimpleHTTPRequestHandler):
                     self.wfile.flush()
                     last_send = now
                 time.sleep(1 / SEND_RATE)
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:                                               # the page closed or went away
             pass
+        finally:
+            STREAMS -= 1
+            print(f'Page disconnected ({STREAMS} open)', flush=True)
 
-    def log_message(self, *args):                                     # keep the terminal quiet
-        pass
+    def log_message(self, fmt, *args):                                # quiet, except the page's API calls (to find problems)
+        full = getattr(self, 'path', '') or ''
+        path = full.split('?')[0]
+        if path == '/':                                               # which browser opened the page
+            ua = self.headers.get('User-Agent', '') if getattr(self, 'headers', None) else ''
+            browser = 'Safari' if 'Safari' in ua and 'Chrome' not in ua else 'Chrome' if 'Chrome' in ua else ua[:40]
+            print(f'Page opened in {browser} from {self.client_address[0]}', flush=True)
+        if path.startswith('/api/') and path not in ('/api/mode', '/api/say', '/api/log'):
+            print(f'{self.client_address[0]} {getattr(self, "command", "")} {full[:80]} -> {args[1] if len(args) > 1 else ""}', flush=True)
+
+
+def watch_code():
+    """
+    Restart by itself when a Python file changes (after an update), so the page never talks to old code.
+    The page's files (static/) don't need it: they're read fresh on every load.
+    """
+    files = [os.path.join(HERE, f) for f in ('server.py', 'voice.py', 'apex.py', 'briefing.py')] + \
+            [os.path.join(PROJECT, f) for f in ('recorder.py', 'ps5_analysis.py')]
+    stamp = lambda: [os.path.getmtime(f) if os.path.exists(f) else 0 for f in files]
+    before = stamp()
+    while True:
+        time.sleep(2)
+        if stamp() == before:
+            continue
+        time.sleep(1)                                                 # let the copy finish
+        print('Code changed: restarting the dashboard...', flush=True)
+        voice.stop()                                                  # Piper would keep its port otherwise
+        if RECORDER:
+            RECORDER.close()
+        os.execv(sys.executable, [sys.executable] + sys.orig_argv[1:])   # same command, fresh code
 
 
 def lan_ip():
@@ -665,21 +889,18 @@ def main():
     except ImportError:
         print('FastF1 not installed: real-driver ghosts are off (your best lap still works).')
 
-    global SESSION_FILE, REPLAY
-    SESSION_FILE = args.replay
-    REPLAY = bool(args.replay)
+    # always listen for the game (recorded in Live mode); replays start from the Session tab, or with --replay
+    os.makedirs(pa.LAPS_FOLDER, exist_ok=True)
+    threading.Thread(target=udp_source, daemon=True).start()
+    print(f'Mode: {MODE.capitalize()} (switch it at the top of the dashboard)')
+    threading.Thread(target=watch_code, daemon=True).start()
     if args.replay:
-        source = threading.Thread(target=replay_source, args=(args.replay, args.speed, args.from_lap), daemon=True)
-    else:
-        os.makedirs(pa.LAPS_FOLDER, exist_ok=True)
-        path = os.path.join(pa.LAPS_FOLDER, datetime.now().strftime('session_%Y-%m-%d_%H-%M-%S.csv'))
-        SESSION_FILE = path
-        source = threading.Thread(target=udp_source, args=(path,), daemon=True)
-    source.start()
+        start_replay(args.replay, args.speed, args.from_lap)
 
     server = ThreadingHTTPServer(('', args.port),
                                  functools.partial(Handler, directory=os.path.join(HERE, 'static')))
     server.daemon_threads = True
+    print(voice.start())
     print(f'\nDashboard:  http://localhost:{args.port}')
     ip = lan_ip()
     if ip:
@@ -688,9 +909,11 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        voice.stop()                                              # Piper stops with the dashboard
         if RECORDER:
             RECORDER.close()
-            print(f'\nSaved {RECORDER.rows} samples to {RECORDER.path}')
+            if RECORDER.rows:                                     # nothing to say if the game never sent data
+                print(f'\nSaved {RECORDER.rows} samples to {RECORDER.path}')
         print('Stopped.')
 
 

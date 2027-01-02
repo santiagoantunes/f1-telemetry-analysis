@@ -6,7 +6,7 @@ Formula 1 telemetry projects built with Python: real 2026 session data from [Fas
 |---|---|---|
 | 01 | [Lap Comparison](01_lap_comparison/lap_comparison.ipynb) | Where did Antonelli find 0.399 s over his teammate Russell at the 2026 Miami GP? |
 | 02 | [Track Guide](02_track_guide/) | A reusable tool that builds a driving guide for any track, driver and session |
-| 03 | [PS5 Telemetry](03_ps5_telemetry/) | A live recorder for the F1 25 game, plus an analysis of my own laps against each other and against Antonelli's pole lap |
+| 03 | [PS5 Telemetry](03_ps5_telemetry/) | A live recorder for the F1 25 game, an analysis of my laps against each other and against Antonelli's pole lap, and a live dashboard with a ghost, a voice coach and an AI assistant |
 
 ---
 
@@ -100,13 +100,50 @@ My best valid lap (1:34.061 in this chart, 1:34.070 by the game's timer) vs Anto
 
 More: [my driving guide](03_ps5_telemetry/images/miami_my_best_driving_guide.png) · [my gear map](03_ps5_telemetry/images/miami_my_best_gear_map.png)
 
+### Live dashboard
+
+A browser dashboard that runs on my laptop while I drive (or on an iPad or phone on the same Wi-Fi). It reads the same UDP stream as the recorder and records the session at the same time.
+
+![Live tab](03_ps5_telemetry/images/dashboard_live.png)
+
+| Tab | What it shows |
+|---|---|
+| **Live** | Widgets I can add, move and resize like a phone home screen: speed and revs, pedals, ERS, tyres, the track map coloured by full throttle / lift / braking, the live delta, sectors, inputs, time gap, gear map, mini-sectors, next corner, recent laps and the other drivers on track |
+| **Ghost** | Race against my best lap or any real driver's lap from FastF1, lined up on the game track: where the ghost braked, the gap, and a corner-by-corner table |
+| **Briefing** | Before driving: track character, a setup and tyre strategy for the chosen race length (based on EA's F1 25 setup guide and community setups), and what to focus on |
+| **Session** | Every lap with the best sectors in purple, theoretical best, consistency and where the time is; updates after every lap |
+
+![Ghost tab: me vs Antonelli](03_ps5_telemetry/images/dashboard_ghost.png)
+
+**Delta, the coach.** After every braking zone, Delta compares my lap with the ghost: braking point, where I come off the brake (trail braking), apex speed, gear and time. Against a real driver it only judges the driving: metres where we're both flat out are put down to the car. It writes a Detailed or a Simple version, and it can speak:
+
+- **Before the corner**, about 3 seconds before the ghost's braking point, but only where I lost time on the previous lap: *"Turn 17. Carry the brake closer to the apex, like Antonelli."*
+- **At the corner exit**, a short review: *"Turn 8. 6 tenths down on Antonelli. Brake earlier."*
+- In a British neural voice (Piper) that runs on the laptop, with a team-radio filter. A line that would arrive too late is dropped instead of played.
+
+**Apex, the assistant.** A chat panel on every tab for questions about setup terms, the current session or real results (*"Who won the 2008 drivers' championship?"*). A small local model (Qwen 2.5 3B through Ollama) writes the answer, but every fact comes from Python: a glossary, the live data, the session summary, and FastF1 results and standings. So it can't invent lap times. Start a message with "remember" and it keeps a note for next time.
+
+**Live or Replay.** A switch at the top: Live shows the game and records it, Replay plays a recording (a whole session or from any lap) and ignores the game, so nothing is recorded when I just want to play. A panel shows the exact PS5 telemetry settings with my Mac's IP and checks that the PS5 is actually sending. At a race start the five red lights appear on screen in step with the game.
+
+![Briefing tab](03_ps5_telemetry/images/dashboard_briefing.png)
+
+**What the new views added (Miami, my best lap vs Antonelli's pole lap)**
+
+- **T17 is a trail-braking problem, not a braking-point problem:** we brake in the same place, but I come off the brake 40 m before the apex and he does 10 m before it.
+- **T16 is the opposite:** I'm still braking 12 m after the apex, while he's off the brake 18 m before it.
+- **Throttle isn't where I lose time:** I'm flat at the apex everywhere (traction control helps on a controller), while he squeezes the throttle on over 60–150 m.
+- **Free time already shown:** my best sectors from valid laps add up to 1:33.692, 0.38 s faster than my best lap.
+
 ### How it works
 
-- **Recording:** every packet starts with a 29-byte header (packet type and which car is mine). The recorder decodes 4 packet types (motion, session, lap data, car telemetry) with Python's `struct` and writes one row per telemetry packet.
+- **Recording:** every packet starts with a 29-byte header (packet type and which car is mine). The recorder decodes 7 packet types (motion, session, lap data, events, participants, car telemetry, car status) with Python's `struct` and writes one row per telemetry packet. The other cars' positions, names and the start lights go to the dashboard only, not into the recording.
 - **Cleaning:** a flashback makes the game's frame counter jump backward, so a sample is kept only if every later sample has a higher frame number. The same rule removes pauses. Out laps and laps with Wi-Fi dropouts are excluded.
 - **Comparing laps:** every lap is resampled to one point per metre with `np.interp`, so laps can be compared at the same place on track. Corners are found automatically from the speed (the slowest point within 150 m after losing at least 25 km/h).
 - **Track maps:** my lap is converted to FastF1's format so the drawing functions from project 02 work unchanged. Official corner numbers are placed at the same fraction of the lap.
 - **Me vs a real driver:** FastF1 measures distance by adding up speed × time, which drifts (5,342 m vs the game's 5,410 m at Miami). The two laps are aligned at the slowest point of each big corner, and the real lap's distance is stretched in between.
+- **Dashboard:** a small Python server decodes the UDP packets with `recorder.py` and pushes every sample to the browser with Server-Sent Events; the page draws everything on canvas. The reference is my best valid lap at that track across all recordings, and it updates as soon as I set a new best. The server runs in the background (a macOS LaunchAgent), restarts itself when its code changes, and open pages reload to match.
+- **Official turn numbers:** the corners found from my speed are named after FastF1's official turns, lined up on my lap at the corner apexes. Simply scaling by lap length was up to 40 m off and called T1 "T2".
+- **Voice timing:** reviews are judged 150 m after the apex, not halfway to the next corner, and next lap's warnings are generated right after each corner so they play instantly. Piper runs in its own Python 3.13 environment because its engine (onnxruntime) doesn't support Python 3.15 yet.
 
 ### Using it
 
@@ -120,7 +157,6 @@ vs = compare_to_real(df, 2026, 'Miami', 'RUS')     # any real driver, track and 
 plot_vs_real(vs)
 ```
 
-**Coming next:** a live dashboard in the browser (speed, gear, inputs, tyres, live delta to my best lap) and a voice coach that gives race-engineer style feedback on the straights.
 
 ---
 
@@ -131,6 +167,9 @@ plot_vs_real(vs)
 - The downforce suggestion is a rule of thumb, not a setup model.
 - The game car and the real car aren't the same, so a game-vs-real comparison shows driving differences best in the corners. Time lost while both are flat out is mostly the car.
 - On a controller, the throttle is often fully pressed or fully released, so part-throttle use looks different from a real driver's.
+- The coach doesn't judge throttle timing or steering: a real driver's progressive throttle would wrongly read as "get on the throttle later", and FastF1 has no steering data.
+- Apex uses a small 3B model, so it can misread a question. The numbers it gives come from Python, not from the model.
+- Other drivers are shown live only (they aren't saved in recordings), and the gaps to them only make sense in a race.
 
 ## How to run
 
@@ -157,6 +196,33 @@ Then open any notebook and run the cells in order. Downloaded data is cached in 
 3. Run `python3 recorder.py` in `03_ps5_telemetry/`, drive, and press **Ctrl + C** when you're done. The recording is saved in `03_ps5_telemetry/laps/`.
 4. Open `03_ps5_telemetry/analysis.ipynb` and click **Run All**.
 
+**Live dashboard** (always on, in the background, on a Mac):
+
+```bash
+cd 03_ps5_telemetry/dashboard
+./autostart.sh install      # starts now and every time you log in
+./autostart.sh restart      # restart it
+./autostart.sh status       # is it running?
+./autostart.sh logs         # what it's doing (Ctrl + C stops watching)
+./autostart.sh uninstall    # stop it and don't start at login
+```
+
+Or run it by hand (after `./autostart.sh uninstall`): `../../.venv/bin/python server.py`, and Ctrl + C to stop.
+
+Open http://localhost:8000 (the log also prints a link for an iPad or phone on the same Wi-Fi). Use the **Live / Replay** switch at the top: in Live it shows and records the game; in Replay, pick a recording in the **Session** tab (the whole session or from a lap) and press **Replay**.
+
+Optional extras (the dashboard works without them):
+
+- **Apex:** install [Ollama](https://ollama.com), then `ollama pull qwen2.5:3b`. Without it, Apex still answers setup-term questions from its glossary.
+- **Neural voice:** run these from the project folder; without them the coach uses the computer's built-in voice.
+
+```bash
+uv venv .venv-voice --python 3.13
+uv pip install --python .venv-voice "piper-tts[http]"
+.venv-voice/bin/python -m piper_tts.download_voices en_GB-alan-medium --download-dir 03_ps5_telemetry/dashboard/voices
+```
+
+
 ## Project structure
 
 ```
@@ -171,6 +237,13 @@ Then open any notebook and run the cells in order. Downloaded data is cached in 
 │   ├── recorder.py            ← records F1 25 telemetry over Wi-Fi
 │   ├── ps5_analysis.py        ← cleaning, lap comparison, consistency, me vs real driver
 │   ├── analysis.ipynb
+│   ├── dashboard/
+│   │   ├── server.py          ← live dashboard server (UDP in, browser out)
+│   │   ├── briefing.py        ← setup and strategy knowledge
+│   │   ├── apex.py            ← Apex: glossary, FastF1 lookups, local AI
+│   │   ├── voice.py           ← neural voice (Piper)
+│   │   ├── autostart.sh       ← runs the dashboard in the background (macOS)
+│   │   └── static/            ← the page: index.html, style.css, app.js, widgets.js, previews/
 │   ├── laps/                  ← my recordings (CSV)
 │   └── images/
 ├── requirements.txt
@@ -179,7 +252,7 @@ Then open any notebook and run the cells in order. Downloaded data is cached in 
 
 ## Tools
 
-Python · FastF1 · pandas · NumPy · matplotlib · adjustText · Jupyter · UDP sockets (`socket`, `struct`)
+Python · FastF1 · pandas · NumPy · matplotlib · adjustText · Jupyter · UDP sockets (`socket`, `struct`) · Server-Sent Events · JavaScript (canvas, Web Audio) · Ollama (Qwen 2.5) · Piper TTS
 
 ## Author
 

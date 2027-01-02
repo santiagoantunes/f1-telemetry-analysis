@@ -75,25 +75,159 @@ document.querySelectorAll('.tab').forEach((btn) => btn.addEventListener('click',
 window.addEventListener('resize', () => { invalidateMaps(); dirty = true; });
 
 // ---------------------------------------------------------------- server connection
+// Browsers allow only 6 open connections per site, and every dashboard tab keeps one open for the stream.
+// So a tab gives its connection back after 30 s in the background (or when it's closed), and takes it
+// again when you look at it. Otherwise a 7th tab would wait forever, stuck on "Connecting".
+let es = null, hideTimer = null;
 function connect() {
-  const es = new EventSource('/stream');             // Server-Sent Events: the server pushes, we listen
-  es.onopen = () => setConnection(true);
+  if (es) return;
+  es = new EventSource('/stream');                   // Server-Sent Events: the server pushes, we listen
+  es.onopen = () => { setConnection(true); checkBoot(); };
   es.onerror = () => setConnection(false);           // the browser reconnects by itself
   es.onmessage = (e) => onSample(JSON.parse(e.data));
 }
+// the server restarted (an update): reload so the page matches its code
+let serverBoot = null;
+function checkBoot() {
+  fetch('/api/mode').then((r) => r.json()).then((r) => {
+    if (serverBoot && r.boot && r.boot !== serverBoot) location.reload();
+    serverBoot = r.boot || serverBoot;
+  }).catch(() => {});
+}
+function disconnect() {
+  if (es) { es.close(); es = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(hideTimer);
+  if (document.hidden) hideTimer = setTimeout(disconnect, 30000);
+  else connect();
+});
+window.addEventListener('pagehide', disconnect);
+window.addEventListener('pageshow', (e) => { if (e.persisted) connect(); });   // back to a page Safari kept in memory
 
 function setConnection(on) {
   const state = !on ? 'off' : !sample ? 'wait' : sample.replay ? 'replay' : 'on';   // a replay isn't live
   $('conn').className = `conn ${state}`;
-  $('conn').querySelector('span').textContent = { on: 'Live', replay: 'Replay', wait: 'No data yet', off: 'Offline' }[state];
+  $('conn').querySelector('span').textContent = {
+    on: 'Receiving', replay: 'Playing', off: 'Offline',
+    wait: mode === 'replay' ? 'Pick a recording in Session' : 'Waiting for the game',
+  }[state];
+  $('sStop').hidden = state !== 'replay';
+  updateSetup();
+}
+
+// ---------------------------------------------------------------- Live / Replay mode
+// Live: the dashboard shows the game and records it. Replay: it plays your recordings and ignores the game
+// (nothing is recorded, so you can just play). The server remembers the choice.
+let mode = 'live';
+function showMode(m) {
+  mode = m;
+  document.querySelectorAll('#modeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
+  setConnection(!!es && es.readyState === 1);
+}
+async function switchMode(m) {
+  let res = null;
+  try { res = await getJSON(`/api/mode?set=${m}`, 10000); } catch (e) { return e.name === 'AbortError' ? null : serverOld(); }
+  resetLive();
+  showMode(res.mode);
+  if (res.mode === 'replay') document.querySelector('.tab[data-tab="session"]').click();   // pick what to play
+  else { document.querySelector('.tab[data-tab="live"]').click(); ps5Open(true); }   // Live: how to connect the PS5, and whether it is
+}
+document.querySelectorAll('#modeSeg button').forEach((b) => b.addEventListener('click', () => { if (b.dataset.mode !== mode) switchMode(b.dataset.mode); }));
+fetch('/api/mode').then((r) => r.json()).then((r) => showMode(r.mode)).catch(serverOld);
+// the page is newer than the server that's running (it reads new files, but runs old code until restarted)
+function serverOld() {
+  $('conn').className = 'conn off';
+  $('conn').querySelector('span').textContent = 'Server needs a restart';
+  $('conn').title = 'In Terminal: cd ~/Documents/F1-Telemetry/03_ps5_telemetry/dashboard && ./autostart.sh restart';
+}
+
+// PS5 panel (click the status in Live mode): the settings to type in on the PS5, and whether it's sending.
+// It opens by itself when you switch to Live and closes once your data arrives.
+let ps5Timer = null;
+function ps5Open(on) {
+  $('ps5Pop').hidden = !on;
+  if (on && !ps5Timer) { checkPs5(); ps5Timer = setInterval(checkPs5, 1500); }
+  if (!on && ps5Timer) { clearInterval(ps5Timer); ps5Timer = null; }
+}
+function updateSetup() {                                // data arrived, or Replay mode: the panel isn't needed
+  if (sample || mode !== 'live') ps5Open(false);
+}
+async function checkPs5() {
+  let r;
+  try { r = await (await fetch('/api/mode')).json(); } catch (e) { return; }
+  $('ps5Ip').textContent = r.ip || 'not on Wi-Fi';
+  $('ps5Port').textContent = r.port;
+  const g = r.game && r.game.seconds_ago < 5 ? r.game : null;      // heard from the game in the last 5 s
+  let dot = '', state, hint;
+  if (!g) {
+    state = 'Waiting for the PS5';
+    hint = 'Set these on the PS5, then start a session: the game only sends data on track. Same Wi-Fi as this Mac.';
+  } else if (g.format !== 2025) {
+    dot = 'bad'; state = `Connected, but UDP Format is ${g.format}`;
+    hint = 'Set UDP Format to 2025. The dashboard reads the 2025 format only.';
+  } else {
+    dot = 'ok'; state = 'Connected to the PS5';
+    hint = `Receiving from ${g.from}. Your data shows up once you're on track.`;
+  }
+  $('ps5Dot').className = dot; $('ps5State').textContent = state; $('ps5Hint').textContent = hint;
+}
+$('conn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (mode === 'replay') { document.querySelector('.tab[data-tab="session"]').click(); return; }   // pick a recording
+  ps5Open($('ps5Pop').hidden);
+});
+$('ps5Pop').addEventListener('click', (e) => e.stopPropagation());
+document.addEventListener('click', () => ps5Open(false));
+$('ps5Copy').addEventListener('click', async () => {
+  const ip = $('ps5Ip').textContent;
+  try { await navigator.clipboard.writeText(ip); }
+  catch (e) {                                          // no clipboard (iPad over http): select it so you can copy
+    const range = document.createRange(); range.selectNodeContents($('ps5Ip'));
+    getSelection().removeAllRanges(); getSelection().addRange(range); return;
+  }
+  $('ps5Copy').textContent = 'Copied'; setTimeout(() => { $('ps5Copy').textContent = 'Copy'; }, 1500);
+});
+
+// race start: the game says each time a red light comes on, and when they go out
+let lightsShown = null;
+function showLights(n) {
+  if (n === undefined) n = null;
+  if (n === lightsShown) return;
+  lightsShown = n;
+  $('lights').hidden = n === null;
+  if (n === null) return;
+  $('lights').querySelectorAll('i').forEach((el, k) => el.classList.toggle('on', k < n));
+  $('lightsText').textContent = n === 0 ? 'LIGHTS OUT' : '';
+}
+
+// back to an empty screen (a replay stopped, or the mode changed) without reloading the page
+const liveBlank = [...document.querySelectorAll('#tab-live .live-grid .card *, #track, #session')].map((el) =>
+  [el, el.children.length ? null : el.textContent, el.className, el.getAttribute('style')]);
+function resetLive() {
+  liveBlank.forEach(([el, text, cls, style]) => {
+    if (text !== null) el.textContent = text;
+    el.className = cls;
+    if (style === null) el.removeAttribute('style'); else el.setAttribute('style', style);
+  });
+  showLights(null);
+  sample = null; lapNum = null; sectorNow = 1; trail = []; trace = []; splits = []; sectorClass = [];
+  bestSector = [null, null, null]; cornersDone = new Set(); cornerRows = []; cued = new Set(); spoken = new Set();
+  renderCornerTable();
+  if (typeof recentLaps !== 'undefined') { recentLaps.length = 0; renderRecentLaps(); }   // widgets.js
+  if (typeof drvListKey !== 'undefined') drvListKey = '';
+  setConnection(!!es && es.readyState === 1);
+  dirty = true;
 }
 
 async function loadReference(version) {
   refVersion = version;
   ref = await (await fetch('/api/reference')).json();
+  forgetVoiceMemory();                               // corners may have moved: start fresh
   $('refNote').textContent = ref.available ? `Reference · lap ${ref.lap} · ${fmt(ref.lap_time)}` : 'No reference lap yet';
   $('refTime').textContent = ref.available ? fmt(ref.lap_time) : '–';
   invalidateMaps(); dirty = true;
+  coachGhost();
 }
 
 function drivingState(s) {
@@ -105,13 +239,17 @@ function onSample(s) {
   if (s.ref_version !== refVersion) loadReference(s.ref_version);
   if (s.ghost_version !== ghostVersion) loadGhost(s.ghost_version);
   const first = !sample;
+  const modeChanged = !!sample && sample.replay !== s.replay;   // a replay started or stopped
+  if (s.mode && s.mode !== mode) showMode(s.mode);   // switched on another screen
+  showLights(s.lights);
 
   if (s.lap !== lapNum) {                              // a new lap started
+    if (lapNum !== null && typeof onLapDone === 'function') onLapDone(sample, s);   // Recent laps widget
     if (lapNum !== null && s.last_lap_s) { splits[2] = s.last_lap_s; finishSector(2); }
     trail = []; trace = []; lapNum = s.lap; sectorNow = s.sector;
     // Session tab open on the recording you're making: add the lap you just finished (after the file saves)
     if ($('tab-session').classList.contains('active') && sessCurrent && $('sFile').value === sessCurrent) setTimeout(loadSession, 1500);
-    cornersDone = new Set(); cornerRows = []; renderCornerTable();
+    cornersDone = new Set(); cornerRows = []; renderCornerTable(); cued = new Set(); spoken = new Set();
     if (s.lap_distance < 100) { splits = []; sectorClass = []; }
   }
   if (s.sector > sectorNow && sample) {                // crossed into S2 or S3
@@ -128,12 +266,14 @@ function onSample(s) {
     const last = trace[trace.length - 1];
     if (!last || s.lap_distance - last.d >= 2) {       // one point every 2 m is smooth and light
       trace.push({ d: s.lap_distance, v: s.speed, t: s.throttle, b: s.brake, delta: s.delta, lt: s.lap_time_s, g: s.gear });
-      trail.push({ d: s.lap_distance, x: s.x, y: -s.z, s: drivingState(s) });
+      trail.push({ d: s.lap_distance, x: s.x, y: -s.z, s: drivingState(s), g: s.gear });
     }
   }
   sample = s;
-  if (first) setConnection(true);
+  if (first || modeChanged) setConnection(true);
   checkCorners(s);
+  checkCues(s);
+  checkExits(s);
   dirty = true;
 }
 
@@ -320,6 +460,36 @@ function drawGauge(s) {
   }
 }
 
+// ---------------------------------------------------------------- corner numbers on a map
+// Each number goes beside its corner, on the side facing away from the rest of the track,
+// so it can't look like it belongs to a straight that runs close by.
+function drawCornerNumbers(ctx, corners, track) {    // corners: [{n, a, b}], track: [[a, b], ...] (screen pixels)
+  const placed = [];
+  const clearance = (x, y) => {                      // distance to the nearest piece of track or other number
+    let best = Infinity;
+    for (let k = 0; k < track.length; k += 2) best = Math.min(best, Math.hypot(track[k][0] - x, track[k][1] - y));
+    placed.forEach(([px, py]) => { best = Math.min(best, Math.hypot(px - x, py - y) * 0.8); });
+    return best;
+  };
+  ctx.font = '500 11px Inter, sans-serif'; ctx.fillStyle = C.muted; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  corners.forEach((c) => {
+    let i = 0, d0 = Infinity;                          // the corner's point on the drawn track
+    track.forEach((p, k) => { const d = Math.hypot(p[0] - c.a, p[1] - c.b); if (d < d0) { d0 = d; i = k; } });
+    const p0 = track[Math.max(0, i - 3)], p1 = track[Math.min(track.length - 1, i + 3)];
+    const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+    const nx = -(p1[1] - p0[1]) / len, ny = (p1[0] - p0[0]) / len;   // perpendicular to the track
+    let best = null;
+    for (const side of [1, -1]) for (const dist of [15, 21]) {
+      const x = track[i][0] + nx * side * dist, y = track[i][1] + ny * side * dist;
+      const score = clearance(x, y);
+      if (!best || score > best.score) best = { x, y, score };
+    }
+    ctx.fillText(c.n, best.x, best.y);
+    placed.push([best.x, best.y]);
+  });
+  ctx.textBaseline = 'alphabetic';
+}
+
 // ---------------------------------------------------------------- track maps (Live and Ghost tabs)
 const maps = {
   live: { canvas: $('map'), layer: null, project: null, ghostTab: false },
@@ -389,8 +559,8 @@ function buildStaticLayer(m, w, h, dpr) {
     tick(0, '#f2f2f3', 2.5, 'Start');
     tick(ref.sector_d[0], '#55555c', 1.5, 'S2');
     tick(ref.sector_d[1], '#55555c', 1.5, 'S3');
-    ctx.font = '500 11px Inter, sans-serif'; ctx.fillStyle = C.muted; ctx.textAlign = 'center';
-    ref.corners.forEach((c) => { const [a, b] = project(c.x, c.y); ctx.fillText(c.n, a + 16, b - 14); });
+    drawCornerNumbers(ctx, ref.corners.map((c) => { const [a, b] = project(c.x, c.y); return { n: c.label, a, b }; }),
+                      pts.map((p) => project(p.x, p.y)));
   }
   return layer;
 }
@@ -468,6 +638,7 @@ function compSplits() {
 async function loadGhost(version) {
   ghostVersion = version;
   ghost = await (await fetch('/api/ghost')).json();
+  forgetVoiceMemory();                               // a different ghost brakes in different places
   const st = $('gStatus');
   st.className = `meta ${ghost.status}`;
   st.textContent = { idle: 'Off', loading: 'Loading…', ready: 'Ready', error: 'Error' }[ghost.status] || ghost.status;
@@ -484,6 +655,7 @@ async function loadGhost(version) {
   deltaPref = 'ghost';                              // a new ghost: race it
   updateDeltaToggle();
   invalidateMaps(); dirty = true;
+  coachGhost();
 }
 
 function requestGhost(type) {
@@ -562,8 +734,8 @@ function checkCorners(s) {
 const zoneStart = (k) => (k === 0 ? 0 : (ref.corners[k - 1].d + ref.corners[k].d) / 2);
 const zoneEnd = (k) => (k === ref.corners.length - 1 ? ref.length : (ref.corners[k].d + ref.corners[k + 1].d) / 2);
 
-function compareCorner(k) {
-  const zs = zoneStart(k), ze = zoneEnd(k), apex = ref.corners[k].d;
+function compareCorner(k, until) {                  // until: stop early (the voice judges at the corner exit)
+  const zs = zoneStart(k), ze = until ?? zoneEnd(k), apex = ref.corners[k].d;
   const mine = trace.filter((p) => p.d >= zs && p.d <= ze);
   if (mine.length < 5 || mine[0].d > zs + 30) return null;       // joined in the middle of this corner
   const myBrakeP = mine.find((p) => p.d <= apex + 20 && p.b > 0.1);
@@ -572,6 +744,9 @@ function compareCorner(k) {
   const idx = ghost.dist.map((d, i) => i).filter((i) => ghost.dist[i] >= zs && ghost.dist[i] <= ze);
   const gBrakeI = idx.find((i) => ghost.dist[i] <= apex + 20 && ghost.brake[i] > 0.1);
   const gMinI = idx.reduce((a, i) => (ghost.speed[i] < ghost.speed[a] ? i : a), idx[0]);
+  // where each of you comes OFF the brake (trail braking = carrying a little brake toward the apex)
+  const myRelP = mine.filter((p) => p.d <= apex + 20 && p.b > 0.1).pop();
+  const gRelI = idx.filter((i) => ghost.dist[i] <= apex + 20 && ghost.brake[i] > 0.1).pop();
 
   // time you lost (+) or gained (−) here, split in two: metres where you're BOTH flat out are the car
   // (power and drag), everything else (braking, turning, part throttle) is your driving
@@ -583,10 +758,11 @@ function compareCorner(k) {
     if (b.t >= 0.95 && interp(b.d, ghost.dist, ghost.throttle) >= 0.95) dtCar += step;
   }
   return {
-    k, n: ref.corners[k].n, dt, dtCar, dtDrive: dt - dtCar, real: ghost.type === 'real',
+    k, n: ref.corners[k].n, label: ref.corners[k].label, dt, dtCar, dtDrive: dt - dtCar, real: ghost.type === 'real',
     myBrake: myBrakeP ? Math.round(myBrakeP.d) : null, gBrake: gBrakeI != null ? Math.round(ghost.dist[gBrakeI]) : null,
     myMin: Math.round(myMin.v), gMin: Math.round(ghost.speed[gMinI]),
     myGear: myMin.g, gGear: Math.round(ghost.gear[gMinI]),
+    myRel: myRelP ? Math.round(myRelP.d) : null, gRel: gRelI != null ? Math.round(ghost.dist[gRelI]) : null,
   };
 }
 
@@ -620,6 +796,8 @@ function detailedText(r, who) {
   else if (r.myBrake != null) parts.push(`${who} didn't brake here`);
   const dv = r.myMin - r.gMin;
   if (Math.abs(dv) >= 3) parts.push(`${Math.abs(dv)} km/h ${dv > 0 ? 'faster' : 'slower'} at the apex`);
+  if (r.myRel != null && r.gRel != null && Math.abs(r.myRel - r.gRel) > 20)
+    parts.push(`off the brake ${Math.abs(r.myRel - r.gRel)} m ${r.myRel < r.gRel ? 'earlier' : 'later'} than ${who}`);
   if (r.myGear !== r.gGear) parts.push(`gear ${r.myGear} vs ${r.gGear}`);
   let text = cap(parts.length ? parts.join(', ') : `matched ${who}`);
   if (carNote(r) != null) text += ` · car on the straight ${signed(r.dtCar)}`;
@@ -661,8 +839,9 @@ function simpleText(r, who) {
   } else if (dv > 3) {
     t = `Same braking point as ${who}, and more speed through the corner. Good.`;
   } else {
-    t = `You matched ${who} here.`;
+    t = offEarly(r) ? `Same braking point as ${who}.` : `You matched ${who} here.`;
   }
+  if (offEarly(r) && judged(r) > 0.02) t += ` You came off the brake ${r.gRel - r.myRel} m before ${who}: keep a little brake on as you turn in, closer to the apex.`;
   if (r.myGear < r.gGear) t += ` You dropped to ${ord(r.myGear)} gear where ${who} used ${ord(r.gGear)}: that usually means you slowed down too much.`;
   const j = judged(r);
   if (j > 0.02) t += ` That cost you ${j.toFixed(2)} s.`;
@@ -677,16 +856,286 @@ function coach(r) {
   coachFeed.unshift({ ...r, who: ghost.type === 'best' ? 'your best lap' : ghost.label });
   coachFeed = coachFeed.slice(0, 40);
   renderCoach();
+  lastThrough[r.label] = coachFeed[0];               // remembered for the warning before this corner next lap
+  prefetch(cueLine(coachFeed[0]));                   // make next lap's warning now, so it plays on time
 }
+
+// ---------------------------------------------------------------- voice (Delta speaks)
+// Two moments per corner, in the voice of the Detailed / Simple switch:
+//  - BEFORE it (about 3 s before the ghost's braking point): one thing to change from your last lap there.
+//    Quiet if last time was fine.
+//  - AFTER it: how it went. A warning for the next corner always wins over a review of the last one.
+// Uses the browser's built-in speech (Web Speech API) and the most natural English voice on the Mac.
+let voiceOn = false;           // off on every page load: browsers only let a page talk after a click anyway
+const canSpeak = 'speechSynthesis' in window;
+let voice = null, cueTalking = false;
+const lastThrough = {};        // corner label -> your last result there against this ghost
+let cued = new Set();          // corners already warned about on this lap
+let brakeCache = null;         // where the ghost starts braking for each corner (metres)
+
+function pickVoice() {         // a British voice, and its Premium / Enhanced version if the Mac has it
+  const score = (v) => (/premium/i.test(v.name) ? 4 : 0) + (/enhanced/i.test(v.name) ? 3 : 0) +
+    (v.lang === 'en-GB' ? 2 : 0) +
+    (/^(Daniel|Arthur|Serena|Kate|Oliver|Stephanie|Martha|Google UK English)/.test(v.name) ? 1 : 0);
+  const list = canSpeak ? speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en')) : [];
+  voice = list.sort((a, b) => score(b) - score(a))[0] || null;
+  if (voice && !neural) $('coachVoice').title = `Voice: ${voice.name}`;
+}
+if (canSpeak) { pickVoice(); speechSynthesis.addEventListener('voiceschanged', pickVoice); }
+
+// how a voice should say the ghost: "Antonelli", not "ant"
+const SURNAMES = { ANT: 'Antonelli', RUS: 'Russell', VER: 'Verstappen', HAD: 'Hadjar', LEC: 'Leclerc', HAM: 'Hamilton',
+  NOR: 'Norris', PIA: 'Piastri', ALO: 'Alonso', STR: 'Stroll', GAS: 'Gasly', COL: 'Colapinto', SAI: 'Sainz', ALB: 'Albon',
+  OCO: 'Ocon', BEA: 'Bearman', LAW: 'Lawson', LIN: 'Lindblad', HUL: 'Hulkenberg', BOR: 'Bortoleto', PER: 'Perez', BOT: 'Bottas' };
+function spokenWho(who) {
+  if (ghost.type === 'best') return 'your best lap';
+  const opt = document.querySelector(`#gDriver option[value="${who}"], #bDriver option[value="${who}"]`);
+  const full = opt && opt.textContent.includes(' · ') ? opt.textContent.split(' · ')[1] : null;
+  return full ? full.split(' ').slice(-1)[0] : SURNAMES[who] || who.split('').join(' ');
+}
+const turnName = (label) => (label.startsWith('T') ? `Turn ${label.slice(1)}` : `Corner ${label.slice(1)}`);
+const amountSaid = (sec) => {
+  const t = Math.round(Math.abs(sec) * 10);
+  return Math.abs(sec) >= 1 ? `${Math.abs(sec).toFixed(1)} seconds` : t <= 1 ? 'a tenth' : `${t} tenths`;
+};
+
+// the one thing to change, from a corner result (same rules as the Simple text)
+// came off the brake 20 m+ before the ghost: not trail braking into the corner
+const offEarly = (r) => r.myRel != null && r.gRel != null && r.myRel - r.gRel < -20;
+
+function fixFor(r) {
+  const later = r.myBrake != null && r.gBrake != null ? r.myBrake - r.gBrake : null;   // + = you braked later
+  const dv = r.myMin - r.gMin;
+  const m = (x) => Math.max(10, Math.round(Math.abs(x) / 10) * 10);                   // nearest 10 m
+  if (later == null) {
+    if (r.gBrake != null && dv < -3) return { kind: 'tap' };
+    if (r.myBrake != null && r.gBrake == null) return { kind: 'lift' };
+    if (dv < -3) return { kind: 'speed', kph: Math.abs(dv) };
+  } else if (later > 8 && dv < -3) return { kind: 'earlier', metres: m(later) };
+  else if (later < -8) return { kind: 'later', metres: m(later) };
+  else if (offEarly(r)) return { kind: 'trail', metres: m(r.myRel - r.gRel) };
+  else if (dv < -3) return { kind: 'release' };
+  if (r.myGear < r.gGear) return { kind: 'gear', gear: r.gGear };
+  return null;
+}
+
+// BEFORE the corner: one thing to change, against whoever you're racing. Quiet if last time was fine.
+function cueLine(r) {
+  const f = judged(r) > 0.05 ? fixFor(r) : null;
+  if (!f) return null;
+  const who = spokenWho(r.who), detailed = coachMode !== 'simple';
+  const fix = {
+    earlier: detailed ? `Brake about ${f.metres} metres earlier, like ${who}.` : `Brake earlier, like ${who}.`,
+    later: detailed ? `Brake about ${f.metres} metres later, like ${who}.` : `You can brake later, like ${who}.`,
+    trail: detailed ? `Carry the brake about ${f.metres} metres closer to the apex, like ${who}.` : `Carry the brake closer to the apex, like ${who}.`,
+    tap: `${cap(who)} brakes here. Give it a tap.`,
+    lift: `Just lift here, like ${who}.`,
+    speed: `Carry more speed through the apex, like ${who}.`,
+    release: `Release the brake sooner, like ${who}.`,
+    gear: `Use ${ord(f.gear)} gear, like ${who}.`,
+  }[f.kind];
+  return `${turnName(r.label)}. ${fix}`;
+}
+
+// AFTER the corner (at its exit): how it went against whoever you're racing. Short, so it's done before the next one.
+function voiceLine(r) {
+  const name = turnName(r.label), who = spokenWho(r.who), j = judged(r), amount = amountSaid(j);
+  if (Math.abs(j) < 0.05) return `${name}. Level with ${who}.`;
+  if (j < 0) return `${name}. ${cap(amount)} up on ${who}. Nice.`;
+  const f = fixFor(r);
+  if (coachMode === 'simple') {
+    const tip = f && { earlier: 'Brake earlier.', later: 'Brake later.', trail: 'Carry the brake closer to the apex.', tap: 'Tap the brake.', lift: 'Just lift.',
+      speed: 'Carry more speed.', release: 'Release the brake sooner.', gear: `Use ${ord(f.gear)} gear.` }[f.kind];
+    return `${name}. ${cap(amount)} down on ${who}.${tip ? ' ' + tip : ''}`;
+  }
+  // detailed: the one fact that explains it
+  const later = r.myBrake != null && r.gBrake != null ? r.myBrake - r.gBrake : null, dv = r.myMin - r.gMin;
+  let fact = '';
+  if (later != null && Math.abs(later) > 8) fact = `You braked ${Math.abs(later)} metres ${later > 0 ? 'later' : 'earlier'} than ${who}.`;
+  else if (r.gBrake != null && r.myBrake == null) fact = `${cap(who)} braked, you didn't.`;
+  else if (r.myRel != null && r.gRel != null && Math.abs(r.myRel - r.gRel) > 20)
+    fact = r.myRel < r.gRel ? `You came off the brake ${r.gRel - r.myRel} metres before ${who}.` : `You held the brake ${r.myRel - r.gRel} metres longer than ${who}.`;
+  else if (Math.abs(dv) >= 3) fact = `${Math.abs(dv)} kilometres an hour ${dv > 0 ? 'faster' : 'slower'} at the apex.`;
+  else if (r.myGear !== r.gGear) fact = `${ord(r.myGear)} gear, ${who} used ${ord(r.gGear)}.`;
+  return `${name}. ${cap(amount)} down on ${who}. ${fact}`.trim();
+}
+
+// the review is spoken at the corner exit (150 m after the apex), not halfway to the next corner
+let spoken = new Set();
+function checkExits(s) {
+  if (!voiceOn || !ghostReady() || !ref || !ref.corners || s.lap_distance < 0) return;
+  ref.corners.forEach((c, k) => {
+    const at = Math.min(zoneEnd(k), c.d + 150);
+    if (s.lap_distance < at - 60) spoken.delete(k);          // flashback to before the exit: allowed again
+    if (spoken.has(k) || s.lap_distance < at || s.lap_distance > at + 150) return;   // never long after the corner
+    spoken.add(k);
+    // the next corner has a warning to give and its time has come: skip this review (it would land in that braking zone)
+    const next = ref.corners[k + 1], nextLast = next && lastThrough[next.label];
+    if (nextLast && cueLine(nextLast) && brakeCache && s.lap_distance >= brakeCache[k + 1] - leadFor(s)) return;
+    const r = compareCorner(k, at);
+    if (r) say(voiceLine({ ...r, who: ghost.type === 'best' ? 'your best lap' : ghost.label }));
+  });
+}
+
+// ask the server to make a line now, so it's ready (cached) when it's needed
+function prefetch(text) {
+  if (!voiceOn || !neural || !text) return;
+  fetch('/api/say', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) }).catch(() => {});
+}
+
+// Piper (neural voice, on this Mac) when the server has it, otherwise the Mac's built-in voice
+let neural = false, sayId = 0;
+const voiceAudio = new Audio();                      // one player, reused: Safari only unlocks sound per player
+const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+async function checkNeural() {
+  try { const v = await (await fetch('/api/voice')).json(); neural = v.neural; if (neural) $('coachVoice').title = `Voice: ${v.name} (Piper)`; }
+  catch (e) { neural = false; }
+}
+
+// team-radio feel: a short chirp before each line, and the voice filtered like a radio (thin, band-limited)
+let radio = null;
+const CHIRP_MS = 150;
+function radioInit() {                               // during the Voice click: browsers only start audio after a click
+  if (radio) { if (radio.ctx.state !== 'running') radio.ctx.resume(); return; }
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 300;    // no bass
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 3400;    // no sparkle
+    const comp = ctx.createDynamicsCompressor();                                            // even, punchy level
+    const gain = ctx.createGain(); gain.gain.value = 1.5;
+    const src = ctx.createMediaElementSource(voiceAudio);
+    src.connect(hp); hp.connect(lp); lp.connect(comp); comp.connect(gain); gain.connect(ctx.destination);
+    radio = { ctx };
+  } catch (e) { radio = null; }                      // no radio effect, plain voice
+}
+function chirp() {                                   // two short rising tones: "radio on" (our own sound)
+  if (!radio) return;
+  const { ctx } = radio, t = ctx.currentTime;
+  [[1200, 0], [1600, 0.07]].forEach(([f, at]) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t + at);
+    g.gain.linearRampToValueAtTime(0.12, t + at + 0.01);
+    g.gain.linearRampToValueAtTime(0, t + at + 0.06);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(t + at); o.stop(t + at + 0.07);
+  });
+}
+
+async function sayNeural(text, isCue) {
+  const id = ++sayId, t0 = performance.now();        // a newer line wins if this one is still loading
+  voiceAudio.pause();
+  if (isCue) cueTalking = true;
+  try {
+    const r = await fetch('/api/say', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    if (!(r.headers.get('Content-Type') || '').startsWith('audio/')) throw new Error('no audio');
+    const blob = await r.blob();
+    if (id !== sayId) return;                         // a newer line took over
+    const driving = sample && sample.speed > 30;      // late only matters while you're driving (not for the greeting)
+    if (driving && performance.now() - t0 > 1500) { if (isCue) cueTalking = false; return; }   // too late now: skip it
+    const url = URL.createObjectURL(blob);
+    if (voiceAudio.src.startsWith('blob:')) URL.revokeObjectURL(voiceAudio.src);
+    voiceAudio.src = url;
+    voiceAudio.onended = voiceAudio.onerror = () => { if (isCue) cueTalking = false; };
+    chirp();
+    await new Promise((res) => setTimeout(res, CHIRP_MS));
+    if (id !== sayId) return;                         // a newer line took over during the chirp
+    await voiceAudio.play();
+  } catch (e) {                                       // Piper stopped or isn't there: use the Mac voice from now on
+    if (isCue) cueTalking = false;
+    neural = false;
+    say(text, isCue);
+  }
+}
+
+function say(text, isCue = false) {
+  if (!voiceOn || !text) return;
+  if (!isCue && cueTalking) return;                  // never talk over a warning for the next corner
+  if (neural) return sayNeural(text, isCue);
+  if (!canSpeak) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  if (voice) u.voice = voice;
+  u.lang = voice ? voice.lang : 'en-US';
+  u.rate = 1.05;
+  if (isCue) { cueTalking = true; u.onend = u.onerror = () => { cueTalking = false; }; }
+  const id = ++sayId;
+  chirp();
+  setTimeout(() => { if (id === sayId) speechSynthesis.speak(u); }, CHIRP_MS);
+}
+
+const leadFor = (s) => Math.max(120, (s.speed / 3.6) * 3);   // 3 seconds at your current speed, at least 120 m
+
+// called for every sample: warn about the next corner when you're ~3 s from where the ghost brakes
+function checkCues(s) {
+  if (!voiceOn || !ghostReady() || !ref || !ref.corners || s.lap_distance < 0) return;
+  if (!brakeCache) {
+    brakeCache = ref.corners.map((c, k) => {
+      const i = ghost.dist.findIndex((d, n) => d >= zoneStart(k) && d <= c.d + 20 && ghost.brake[n] > 0.1);
+      return i >= 0 ? ghost.dist[i] : c.d - 120;      // no braking: warn a bit before the apex instead
+    });
+  }
+  const lead = leadFor(s);
+  ref.corners.forEach((c, k) => {
+    const at = brakeCache[k] - lead;
+    if (s.lap_distance < at - 50) cued.delete(k);      // flashback to before the warning: allow it again
+    if (cued.has(k) || s.lap_distance < at || s.lap_distance > c.d) return;
+    cued.add(k);
+    const r = lastThrough[c.label];
+    if (r) say(cueLine(r), true);
+  });
+}
+
+function forgetVoiceMemory() {
+  brakeCache = null;
+  cued = new Set();
+  spoken = new Set();
+  Object.keys(lastThrough).forEach((k) => delete lastThrough[k]);
+}
+
+function setVoice(on) {
+  voiceOn = on;
+  const b = $('coachVoice');
+  b.textContent = voiceOn ? 'Voice on' : 'Voice off';
+  b.classList.toggle('on', voiceOn);
+  b.setAttribute('aria-pressed', voiceOn);
+  $('coachTop').textContent = voiceOn ? 'Coach on' : 'Coach off';     // the same switch at the top of the Live tab
+  $('coachTop').classList.toggle('on', voiceOn);
+  $('coachTop').setAttribute('aria-pressed', voiceOn);
+  if (!voiceOn) { if (canSpeak) speechSynthesis.cancel(); voiceAudio.pause(); sayId++; cueTalking = false; }
+}
+setVoice(false);
+checkNeural();
+// the click also unlocks sound: browsers only let a page talk after you've clicked on it
+// Delta compares you with a ghost. With none picked it races your best lap here (once there is one)
+let autoGhostRef = -1;
+function coachGhost() {
+  if (!voiceOn || !ghost || ghost.type !== 'none' || !(ref && ref.available) || autoGhostRef === refVersion) return;
+  autoGhostRef = refVersion;
+  requestGhost('best');
+}
+async function toggleVoice() {
+  setVoice(!voiceOn);
+  if (!voiceOn) return;
+  coachGhost();
+  radioInit();                                                       // radio sound, started during the click
+  voiceAudio.src = SILENT_WAV; voiceAudio.play().catch(() => {});   // unlock the player during the click
+  await checkNeural();                                               // Piper may have finished starting since the page loaded
+  say(coachMode === 'simple' ? "Hey, I'm Delta. I'll talk you through each corner." : 'Delta here. Detailed calls are on.');
+}
+$('coachVoice').addEventListener('click', toggleVoice);
+$('coachTop').addEventListener('click', toggleVoice);
 
 function renderCoach() {
   if (!coachFeed.length) return;
   const text = (c) => (coachMode === 'simple' ? simpleText(c, c.who) : detailedText(c, c.who));
   $('coach').innerHTML = coachFeed.map((c) =>
-    `<li><span class="c">C${c.n}</span><span>${text(c)}</span><span class="t ${judged(c) <= 0 ? 'gain' : 'loss'}">${signed(judged(c))}</span></li>`).join('');
+    `<li><span class="c">${c.label}</span><span>${text(c)}</span><span class="t ${judged(c) <= 0 ? 'gain' : 'loss'}">${signed(judged(c))}</span></li>`).join('');
   const r = coachFeed[0];
   $('coachLive').hidden = !ghostOnLive;
-  $('coachLive').innerHTML = `<b>C${r.n}</b>${text(r)} · <span class="t ${judged(r) <= 0 ? 'gain' : 'loss'}">${signed(judged(r))}</span>`;
+  $('coachLive').innerHTML = `<b>${r.label}</b>${text(r)} · <span class="t ${judged(r) <= 0 ? 'gain' : 'loss'}">${signed(judged(r))}</span>`;
 }
 
 function renderCornerTable() {
@@ -695,7 +1144,7 @@ function renderCornerTable() {
     return;
   }
   const v = (a, b, unit = '') => `${a ?? '–'}${a != null ? unit : ''} <em>/ ${b ?? '–'}${b != null ? unit : ''}</em>`;
-  $('cornerRows').innerHTML = cornerRows.map((r) => `<tr><td>C${r.n}</td><td>${v(r.myBrake, r.gBrake, ' m')}</td>
+  $('cornerRows').innerHTML = cornerRows.map((r) => `<tr><td>${r.label}</td><td>${v(r.myBrake, r.gBrake, ' m')}</td>
     <td>${v(r.myMin, r.gMin, ' km/h')}</td><td>${v(r.myGear, r.gGear)}</td>
     <td class="t ${judged(r) <= 0 ? 'gain' : 'loss'}">${signed(judged(r))}${carNote(r) != null ? ` <em>· car ${signed(r.dtCar)}</em>` : ''}</td></tr>`).join('');
 }
@@ -725,7 +1174,7 @@ function drawTrace() {
   });
   if (ref && ref.available) {
     ctx.textAlign = 'center'; ctx.fillStyle = C.muted;
-    ref.corners.forEach((c) => ctx.fillText(c.n, X(c.d), h - 6));
+    ref.corners.forEach((c) => ctx.fillText(c.label, X(c.d), h - 6));
     ctx.strokeStyle = '#7d7d85'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
     const cmp = deltaVsGhost() ? { dist: ghost.dist, speed: ghost.speed } : ref;   // the ghost's lap while you race it
     ctx.beginPath(); cmp.dist.forEach((d, i) => (i ? ctx.lineTo(X(d), Y(cmp.speed[i])) : ctx.moveTo(X(d), Y(cmp.speed[i]))));
@@ -959,8 +1408,8 @@ function drawBriefMap() {
     while (i < pts.length && brief.states[i] === st) { ctx.lineTo(...P(pts[i][0], pts[i][1])); i++; }
     ctx.stroke();
   }
-  ctx.font = '500 11px Inter, sans-serif'; ctx.fillStyle = C.muted; ctx.textAlign = 'center';
-  (brief.corner_pts || []).forEach((c) => { const [a, b] = P(c.x, c.y); ctx.fillText(c.n, a + 14, b - 12); });
+  drawCornerNumbers(ctx, (brief.corner_pts || []).map((c) => { const [a, b] = P(c.x, c.y); return { n: c.n, a, b }; }),
+                    pts.map((p) => P(p[0], p[1])));
 }
 
 document.querySelector('.tab[data-tab="briefing"]').addEventListener('click', openBriefing);
@@ -994,7 +1443,10 @@ window.addEventListener('resize', () => { if ($('tab-briefing').classList.contai
 function frame() {
   if (dirty) {
     if (sample) updateText(sample);
-    if ($('tab-live').classList.contains('active')) { drawGauge(sample); drawMap(maps.live); drawTrace(); drawDeltaChart(); }
+    if ($('tab-live').classList.contains('active')) {
+      drawGauge(sample); drawMap(maps.live); drawTrace(); drawDeltaChart();
+      if (typeof drawWidgets === 'function') drawWidgets();                      // widgets.js
+    }
     if ($('tab-ghost').classList.contains('active')) { if (sample) updateGhostGap(sample); drawMap(maps.ghost); }
   }
   dirty = false;
@@ -1066,16 +1518,30 @@ let sessCurrent = null;          // the recording being made right now
 
 const RESTART_MSG = "The server doesn't know this tab yet. Stop it in the terminal (Ctrl+C), start it again, then press Refresh.";
 
+// fetch JSON, but give up after a while instead of waiting forever (the page then says so, and you can retry)
+async function getJSON(url, ms) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
+  try { return await (await fetch(url, { signal: ctl.signal })).json(); }
+  catch (e) {
+    try { navigator.sendBeacon('/api/log', `${url}: ${e.name === 'AbortError' ? `no answer in ${ms / 1000} s` : e}`); } catch (x) { /* ignore */ }
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+let sessLoadId = 0;
+const NO_ANSWER = "The dashboard didn't answer. Press Refresh to try again.";
+
+// the list of recordings: fetched every time the tab opens, so new ones show up
 async function openSession() {
-  if (!sessReady) {
+  {
     const st = $('sStatus');
     let res;
     try {
-      res = await (await fetch('/api/sessions')).json();
-    } catch (e) {                                   // an old server answers with a "not found" page, not JSON
-      st.className = 'brief-status error'; st.textContent = RESTART_MSG; return;
+      res = await getJSON('/api/sessions', 10000);
+    } catch (e) {                                   // no answer, or an old server (a "not found" page, not JSON)
+      st.className = 'brief-status error'; st.textContent = e.name === 'AbortError' ? NO_ANSWER : RESTART_MSG; return;
     }
     if (!res.sessions.length) { st.className = 'brief-status'; st.textContent = 'No recordings yet. Drive some laps first.'; return; }
+    const picked = $('sFile').value;                // keep what you picked, if it's still there
     sessReady = true;                               // only once the list is filled, so a failed try can be retried
     // "session_2026-12-31_00-20-03.csv" -> "31 Dec 2026, 00:20"
     const label = (f) => {
@@ -1088,7 +1554,7 @@ async function openSession() {
       `<option value="${esc(s.file)}">${esc(s.track)} · ${label(s.file)}${s.current ? ' · now' : ''}</option>`).join('');
     const now = res.sessions.find((s) => s.current);
     sessCurrent = now ? now.file : null;
-    $('sFile').value = now ? now.file : res.sessions[0].file;
+    $('sFile').value = res.sessions.some((s) => s.file === picked) ? picked : now ? now.file : res.sessions[0].file;
   }
   loadSession();
 }
@@ -1098,11 +1564,16 @@ async function loadSession() {
   const st = $('sStatus');
   st.className = 'brief-status';
   st.textContent = 'Analysing your laps…';
+  $('sFromLap').innerHTML = '<option value="0">Whole session</option>';   // the laps of this recording come with its analysis
+  const id = ++sessLoadId;                          // a newer pick wins if you change recording while this loads
+  let got;
   try {
-    sess = await (await fetch(`/api/session?file=${encodeURIComponent($('sFile').value)}`)).json();
+    got = await getJSON(`/api/session?file=${encodeURIComponent($('sFile').value)}`, 90000);   // the first look at a long recording takes a while
   } catch (e) {
-    sess = { error: RESTART_MSG };
+    got = { error: e.name === 'AbortError' ? NO_ANSWER : RESTART_MSG };
   }
+  if (id !== sessLoadId) return;
+  sess = got;
   if (sess.error) { st.className = 'brief-status error'; st.textContent = sess.error; $('sGrid').hidden = true; return; }
   st.textContent = '';
   $('sGrid').hidden = false;
@@ -1148,6 +1619,9 @@ function renderSession() {
     }).join('') + '</tbody>';
 
   drawSessionChart();
+  // From lap: the laps of this recording
+  $('sFromLap').innerHTML = '<option value="0">Whole session</option>' +
+    s.laps.map((l) => `<option value="${l.Lap}">From lap ${l.Lap} · ${fmt(l.Time)}${l.Valid ? '' : ' · invalid'}</option>`).join('');
 }
 
 function drawSessionChart() {
@@ -1186,5 +1660,19 @@ function drawSessionChart() {
 
 document.querySelector('.tab[data-tab="session"]').addEventListener('click', openSession);
 $('sFile').addEventListener('change', loadSession);
+// play the chosen recording on the Live tab (the server keeps listening for the game: live data ends a replay)
+$('sReplay').addEventListener('click', async () => {
+  const q = new URLSearchParams({ file: $('sFile').value, from_lap: $('sFromLap').value || 0 });
+  let res;
+  try { res = await (await fetch(`/api/replay/start?${q}`)).json(); }
+  catch (e) { res = { ok: false, error: RESTART_MSG }; }   // an old server doesn't know replays yet
+  if (!res.ok) { $('sStatus').className = 'brief-status error'; $('sStatus').textContent = res.error || RESTART_MSG; return; }
+  resetLive(); showMode('replay');                    // a replay switches the dashboard to Replay mode
+  document.querySelector('.tab[data-tab="live"]').click();
+});
+$('sStop').addEventListener('click', async () => {
+  await fetch('/api/replay/stop').catch(() => {});
+  resetLive();                                        // empty screen, still in Replay mode: pick another one
+});
 $('sRefresh').addEventListener('click', loadSession);
 window.addEventListener('resize', () => { if ($('tab-session').classList.contains('active')) drawSessionChart(); });

@@ -438,6 +438,27 @@ def align_distance(mine, real):
     return np.interp(real['lap_distance'], anchors_real, anchors_me)
 
 
+def official_turns(year, event):
+    """
+    Official turn numbers, where they are on the fastest real lap of qualifying (FastF1 metres),
+    and that lap's distance and speed, so turns_on_lap() can move them onto any of your laps.
+    """
+    import fastf1
+    session = fastf1.get_session(year, event, 'Q')
+    session.load(weather=False, messages=False)
+    corners = session.get_circuit_info().corners
+    tel = session.laps.pick_fastest().get_telemetry().add_distance()
+    real = pd.DataFrame({'lap_distance': tel['Distance'].to_numpy(), 'speed': tel['Speed'].to_numpy()})
+    return corners['Number'].to_numpy(), corners['Distance'].to_numpy(), real
+
+
+def turns_on_lap(turns, mine):
+    """Where each official turn is on your lap (metres), lined up at the apexes like compare_to_real()."""
+    numbers, real_d, real = turns
+    on_mine = align_distance(mine, real)                 # real metres -> your metres, at every real sample
+    return numbers, np.interp(real_d, real['lap_distance'], on_mine)
+
+
 def compare_to_real(df, year, event, driver, lap=None, session_type='Q'):
     """
     My lap vs a real lap. The tracks have slightly different lengths, so both are put on

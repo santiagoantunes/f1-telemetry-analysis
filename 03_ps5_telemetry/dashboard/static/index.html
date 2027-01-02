@@ -4,11 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>RaceIQ · Telemetry</title>
+  <script>
+    // errors in the page go to the dashboard's log (~/Library/Logs/f1-dashboard.log), so they can be found and fixed
+    (function () {
+      var send = function (msg) { try { navigator.sendBeacon('/api/log', String(msg).slice(0, 3000)); } catch (e) { /* ignore */ } };
+      addEventListener('error', function (e) { send(e.message + ' at ' + String(e.filename).split('/').pop() + ':' + e.lineno + ':' + e.colno + ' | ' + navigator.userAgent); });
+      addEventListener('unhandledrejection', function (e) { send('Unhandled: ' + (e.reason && (e.reason.stack || e.reason)) + ' | ' + navigator.userAgent); });
+    })();
+  </script>
   <link rel="icon" type="image/svg+xml" href="brand/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=29">
 </head>
 <body>
   <header class="topbar">
@@ -27,8 +35,28 @@
       <button class="tab" data-tab="session">Session</button>
     </nav>
     <div class="status">
+      <button class="apex-btn coach-top" id="coachTop" aria-pressed="false" title="Delta talks you through each corner">Coach off</button>
+      <button class="apex-btn" id="wEdit" title="Rearrange, add and remove Live widgets">Edit</button>
       <button class="apex-btn" id="apexBtn">Ask Apex</button>
-      <span class="conn" id="conn"><i></i><span>Connecting</span></span>
+      <div class="mode-seg" id="modeSeg" title="Live: show and record the game. Replay: play recordings (the game is ignored, nothing is recorded)">
+        <button data-mode="live">Live</button><button data-mode="replay">Replay</button></div>
+      <div class="conn-wrap">
+        <button class="conn" id="conn" title="Connection to the PS5"><i></i><span>Connecting</span></button>
+        <!-- Live mode: what to put in the PS5's settings, and whether it's sending (opens from the status) -->
+        <div class="ps5-pop" id="ps5Pop" hidden>
+          <div class="ps5-state"><i id="ps5Dot"></i><b id="ps5State">Waiting for the PS5</b></div>
+          <p class="ps5-hint" id="ps5Hint"></p>
+          <h4>PS5 · Settings → Telemetry Settings</h4>
+          <dl class="ps5-list">
+            <dt>UDP Telemetry</dt><dd>On</dd>
+            <dt>UDP Broadcast Mode</dt><dd>Off</dd>
+            <dt>UDP IP Address</dt><dd><code id="ps5Ip">–</code><button class="w-btn" id="ps5Copy">Copy</button></dd>
+            <dt>UDP Port</dt><dd id="ps5Port">20777</dd>
+            <dt>UDP Send Rate</dt><dd>60Hz</dd>
+            <dt>UDP Format</dt><dd>2025</dd>
+          </dl>
+        </div>
+      </div>
       <div class="theme">
         <button class="theme-btn" id="themeBtn" aria-label="Team colour"><span class="swatch"></span></button>
         <div class="theme-menu" id="themeMenu"><h4>Team colour</h4></div>
@@ -42,7 +70,7 @@
       <div class="live-grid">
 
         <!-- speed, revs, gear, pedals -->
-        <article class="card gauge-card">
+        <article class="card gauge-card" data-widget="gauge">
           <div class="card-head"><h2>Telemetry</h2><div class="pills"><span class="meta pill" id="ersMode">ERS</span><span class="meta pill" id="drs">DRS</span></div></div>
           <div class="gauge-wrap">
             <canvas id="gauge"></canvas>
@@ -62,7 +90,7 @@
         </article>
 
         <!-- track map -->
-        <article class="card map-card">
+        <article class="card map-card" data-widget="map">
           <div class="card-head"><h2>Track</h2>
             <div class="head-right"><span class="meta" id="refNote">No reference lap yet</span>
               <button class="chip-btn" id="ghostToggle" hidden>Ghost</button></div></div>
@@ -77,7 +105,7 @@
         </article>
 
         <!-- delta -->
-        <article class="card delta-card">
+        <article class="card delta-card" data-widget="delta">
           <div class="card-head"><h2>Delta <span id="deltaWho">vs your best lap</span></h2>
             <div class="mini-seg" id="deltaMode" hidden><button data-mode="ref">Reference</button><button data-mode="ghost" class="active">Ghost</button></div></div>
           <div class="delta" id="delta">–</div>
@@ -87,7 +115,7 @@
         </article>
 
         <!-- tyres around a top-down car -->
-        <article class="card tyre-card">
+        <article class="card tyre-card" data-widget="tyres">
           <div class="card-head"><h2>Tyres</h2><span class="meta">Surface temperature</span></div>
           <div class="tyre-layout">
             <div class="tyre-col">
@@ -157,14 +185,14 @@
         </article>
 
         <!-- speed trace -->
-        <article class="card trace-card">
+        <article class="card trace-card" data-widget="speed">
           <div class="card-head"><h2>Speed</h2>
             <span class="meta"><i class="key" style="--c:var(--accent)"></i>This lap <i class="key dashed"></i><span id="traceCmp">Reference</span></span></div>
           <canvas id="trace"></canvas>
         </article>
 
         <!-- lap timing -->
-        <article class="card lap-card">
+        <article class="card lap-card" data-widget="lap">
           <div class="card-head"><h2>Lap <span id="lapNo"></span></h2><span class="invalid" id="invalid">Invalid</span></div>
           <div class="lap-time"><b id="cur">–:––.–––</b></div>
           <div class="sectors">
@@ -180,6 +208,51 @@
             <div><label id="refLabel">Reference</label><b id="refTime">–</b></div>
           </div>
         </article>
+        <!-- ===== widgets you can add in Edit mode (hidden until added) ===== -->
+        <article class="card" data-widget="inputs">
+          <div class="card-head"><h2>Inputs</h2>
+            <span class="meta"><i class="key" style="--c:var(--green)"></i>Throttle <i class="key" style="--c:var(--red)"></i>Brake <i class="key dashed"></i><span class="w-cmp">Reference</span></span></div>
+          <canvas class="w-canvas" id="wInputs"></canvas>
+        </article>
+        <article class="card" data-widget="gap">
+          <div class="card-head"><h2>Time gap <span class="w-who"></span></h2><span class="meta">green = ahead · red = behind</span></div>
+          <canvas class="w-canvas" id="wGap"></canvas>
+        </article>
+        <article class="card" data-widget="gears">
+          <div class="card-head"><h2>Gear map</h2><span class="meta">this lap</span></div>
+          <canvas class="w-canvas" id="wGears"></canvas>
+        </article>
+        <article class="card" data-widget="minisectors">
+          <div class="card-head"><h2>Mini-sectors</h2><span class="meta" id="wMiniNote"></span></div>
+          <canvas class="w-canvas" id="wMini"></canvas>
+        </article>
+        <article class="card" data-widget="bigdelta">
+          <div class="card-head"><h2>Delta</h2><span class="meta" id="wBigSub"></span></div>
+          <div class="bigdelta" id="wBig">–</div>
+        </article>
+        <article class="card" data-widget="nextcorner">
+          <div class="card-head"><h2>Next corner</h2></div>
+          <div class="nc"><b class="nc-turn" id="wNcTurn">–</b><div class="nc-line" id="wNcBrake"></div><div class="nc-line" id="wNcTarget"></div><p class="nc-tip" id="wNcTip"></p></div>
+        </article>
+        <article class="card" data-widget="drivers">
+          <div class="card-head"><h2>Drivers</h2><span class="meta" id="wDrvMeta"></span></div>
+          <div class="drv"><canvas class="w-canvas" id="wDrvMap"></canvas><ul class="drv-list" id="wDrvList"></ul></div>
+        </article>
+        <article class="card" data-widget="laps">
+          <div class="card-head"><h2>Recent laps</h2></div>
+          <ul class="wlaps" id="wLaps"><li class="empty">Laps appear here as you finish them.</li></ul>
+        </article>
+      </div>
+      <!-- the widget gallery: pictures of the widgets that aren't on screen -->
+      <div class="w-gallery" id="wGallery" hidden>
+        <div class="w-gallery-head"><b>Widgets</b><small>Drag one onto the dashboard, or click to add it</small></div>
+        <div class="w-gallery-row" id="wGalleryRow"></div>
+      </div>
+      <!-- edit the layout: drag cards, add and remove widgets -->
+      <div class="w-bar">
+        <button class="w-btn" id="wReset" hidden>Reset</button>
+        <button class="w-btn" id="wAdd" hidden>+ Add widget</button>
+        <button class="w-btn primary" id="wDone" hidden>Done</button>
       </div>
     </section>
 
@@ -227,7 +300,10 @@
           <!-- coach -->
           <article class="card coach-card">
             <div class="card-head"><h2>Delta <span>· coach</span></h2>
-              <div class="mini-seg" id="coachMode"><button data-mode="detailed">Detailed</button><button data-mode="simple">Simple</button></div></div>
+              <div class="coach-tools">
+                <button class="voice-btn" id="coachVoice" aria-pressed="false">Voice off</button>
+                <div class="mini-seg" id="coachMode"><button data-mode="detailed">Detailed</button><button data-mode="simple">Simple</button></div>
+              </div></div>
             <ul class="coach" id="coach"><li class="empty">Messages appear here as you drive past each corner.</li></ul>
           </article>
         </div>
@@ -332,7 +408,12 @@
       <!-- choose a recording -->
       <article class="card brief-bar">
         <label>Recording<select id="sFile"></select></label>
-        <button class="primary" id="sRefresh">Refresh</button>
+        <label>Start from<select id="sFromLap"></select></label>
+        <div class="s-actions">
+          <button class="w-btn" id="sRefresh">Refresh</button>
+          <button class="w-btn" id="sStop" hidden>Stop replay</button>
+          <button class="primary" id="sReplay" title="Play this recording on the Live tab">Replay</button>
+        </div>
       </article>
       <div class="brief-status" id="sStatus">Loading your sessions…</div>
 
@@ -379,6 +460,9 @@
     </form>
   </aside>
 
-  <script src="app.js?v=7"></script>
+  <!-- race start: the five red lights, in step with the game -->
+  <div class="lights" id="lights" hidden><div class="lights-row"><i></i><i></i><i></i><i></i><i></i></div><b id="lightsText"></b></div>
+  <script src="app.js?v=28"></script>
+  <script src="widgets.js?v=5"></script>
 </body>
 </html>
