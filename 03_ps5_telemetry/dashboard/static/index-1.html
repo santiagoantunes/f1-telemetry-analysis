@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>RaceIQ · Telemetry</title>
+  <script>
+    // errors in the page go to the dashboard's log (~/Library/Logs/f1-dashboard.log), so they can be found and fixed
+    (function () {
+      var send = function (msg) { try { navigator.sendBeacon('/api/log', String(msg).slice(0, 3000)); } catch (e) { /* ignore */ } };
+      addEventListener('error', function (e) { send(e.message + ' at ' + String(e.filename).split('/').pop() + ':' + e.lineno + ':' + e.colno + ' | ' + navigator.userAgent); });
+      addEventListener('unhandledrejection', function (e) { send('Unhandled: ' + (e.reason && (e.reason.stack || e.reason)) + ' | ' + navigator.userAgent); });
+    })();
+  </script>
+  <link rel="icon" type="image/svg+xml" href="brand/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=30">
+</head>
+<body>
+  <header class="topbar">
+    <div class="title">
+      <img class="logo" src="brand/mark.svg" alt="" width="64" height="34" onerror="this.remove()">   <!-- brand/ is private (not on GitHub): no logo, no broken image -->
+      <div>
+        <small><b>Race<em>IQ</em></b> · Telemetry</small>
+        <h1 id="track">Waiting for data</h1>
+      </div>
+      <span class="session" id="session">–</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab active" data-tab="live">Live</button>
+      <button class="tab" data-tab="ghost">Ghost</button>
+      <button class="tab" data-tab="briefing">Briefing</button>
+      <button class="tab" data-tab="session">Session</button>
+    </nav>
+    <div class="status">
+      <button class="apex-btn coach-top" id="coachTop" aria-pressed="false" title="Delta talks you through each corner">Coach off</button>
+      <button class="apex-btn" id="wEdit" title="Rearrange, add and remove Live widgets">Edit</button>
+      <button class="apex-btn" id="apexBtn">Ask Apex</button>
+      <div class="mode-seg" id="modeSeg" title="Live: show and record the game. Replay: play recordings (the game is ignored, nothing is recorded)">
+        <button data-mode="live">Live</button><button data-mode="replay">Replay</button></div>
+      <div class="conn-wrap">
+        <button class="conn" id="conn" title="Connection to the PS5"><i></i><span>Connecting</span></button>
+        <!-- Live mode: what to put in the PS5's settings, and whether it's sending (opens from the status) -->
+        <div class="ps5-pop" id="ps5Pop" hidden>
+          <div class="ps5-state"><i id="ps5Dot"></i><b id="ps5State">Waiting for the PS5</b></div>
+          <p class="ps5-hint" id="ps5Hint"></p>
+          <h4>PS5 · Settings → Telemetry Settings</h4>
+          <dl class="ps5-list">
+            <dt>UDP Telemetry</dt><dd>On</dd>
+            <dt>UDP Broadcast Mode</dt><dd>Off</dd>
+            <dt>UDP IP Address</dt><dd><code id="ps5Ip">–</code><button class="w-btn" id="ps5Copy">Copy</button></dd>
+            <dt>UDP Port</dt><dd id="ps5Port">20777</dd>
+            <dt>UDP Send Rate</dt><dd>60Hz</dd>
+            <dt>UDP Format</dt><dd>2025</dd>
+          </dl>
+        </div>
+      </div>
+      <div class="theme">
+        <button class="theme-btn" id="themeBtn" aria-label="Team colour"><span class="swatch"></span></button>
+        <div class="theme-menu" id="themeMenu"><h4>Team colour</h4></div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================================ LIVE ================================ -->
+    <section class="tabpanel active" id="tab-live">
+      <div class="live-grid">
+
+        <!-- speed, revs, gear, pedals -->
+        <article class="card gauge-card" data-widget="gauge">
+          <div class="card-head"><h2>Telemetry</h2><div class="pills"><span class="meta pill" id="ersMode">ERS</span><span class="meta pill" id="drs">DRS</span></div></div>
+          <div class="gauge-wrap">
+            <canvas id="gauge"></canvas>
+            <div class="gauge-center">
+              <b id="speed">0</b>
+              <small>km/h</small>
+              <span class="rpm"><em id="rpm">0</em> rpm</span>
+            </div>
+            <div class="gear"><small>Gear</small><b id="gear">N</b></div>
+          </div>
+          <div class="pedals">
+            <div class="pedal"><label>Throttle</label><div class="track"><div class="fill thr" id="thr"></div></div><span id="thrTxt">0%</span></div>
+            <div class="pedal"><label>Brake</label><div class="track"><div class="fill brk" id="brk"></div></div><span id="brkTxt">0%</span></div>
+            <div class="pedal"><label>Steering</label><div class="track steer"><span id="steer"></span></div><span id="steerTxt">0</span></div>
+            <div class="pedal"><label>ERS</label><div class="track"><div class="fill ers" id="ers"></div></div><span id="ersTxt">–</span></div>
+          </div>
+        </article>
+
+        <!-- track map -->
+        <article class="card map-card" data-widget="map">
+          <div class="card-head"><h2>Track</h2>
+            <div class="head-right"><span class="meta" id="refNote">No reference lap yet</span>
+              <button class="chip-btn" id="ghostToggle" hidden>Ghost</button></div></div>
+          <div class="map-wrap"><canvas id="map"></canvas></div>
+          <div class="legend">
+            <span><i style="--c:var(--green)"></i>Full throttle</span>
+            <span><i style="--c:var(--yellow)"></i>Lift</span>
+            <span><i style="--c:var(--red)"></i>Braking</span>
+            <span><i class="dot"></i>You</span>
+            <span class="ghost-key" hidden><i class="ring"></i>Ghost <i class="outline"></i>Ghost braking</span>
+          </div>
+        </article>
+
+        <!-- delta -->
+        <article class="card delta-card" data-widget="delta">
+          <div class="card-head"><h2>Delta <span id="deltaWho">vs your best lap</span></h2>
+            <div class="mini-seg" id="deltaMode" hidden><button data-mode="ref">Reference</button><button data-mode="ghost" class="active">Ghost</button></div></div>
+          <div class="delta" id="delta">–</div>
+          <div class="delta-sub" id="deltaSub">ahead · behind</div>
+          <canvas id="deltaChart"></canvas>
+          <div class="coach-line" id="coachLive" hidden></div>
+        </article>
+
+        <!-- tyres around a top-down car -->
+        <article class="card tyre-card" data-widget="tyres">
+          <div class="card-head"><h2>Tyres</h2><span class="meta">Surface temperature</span></div>
+          <div class="tyre-layout">
+            <div class="tyre-col">
+              <div class="ring" id="rFL"><svg viewBox="0 0 80 80"><circle class="bg" cx="40" cy="40" r="33"/><circle class="fg" cx="40" cy="40" r="33"/></svg><div class="ring-text"><b>–</b><small>FL</small></div><span class="brake"></span></div>
+              <div class="ring" id="rRL"><svg viewBox="0 0 80 80"><circle class="bg" cx="40" cy="40" r="33"/><circle class="fg" cx="40" cy="40" r="33"/></svg><div class="ring-text"><b>–</b><small>RL</small></div><span class="brake"></span></div>
+            </div>
+            <svg class="car" viewBox="0 0 200 560" aria-hidden="true">
+              <defs>
+                <linearGradient id="bodyG" x1="0" x2="1" y1="0" y2="0">
+                  <stop offset="0" stop-color="#17181b"/><stop offset="0.5" stop-color="#33353b"/><stop offset="1" stop-color="#17181b"/>
+                </linearGradient>
+                <linearGradient id="tyreG" x1="0" x2="1" y1="0" y2="0">
+                  <stop offset="0" stop-color="#09090a"/><stop offset="0.5" stop-color="#1c1d20"/><stop offset="1" stop-color="#09090a"/>
+                </linearGradient>
+              </defs>
+              <!-- floor -->
+              <path d="M34 262 L166 262 L170 300 L170 420 C170 438 162 448 150 452 L50 452 C38 448 30 438 30 420 L30 300 Z" fill="#141517" stroke="#26272c"/>
+              <!-- front wing: three elements and endplates -->
+              <path d="M18 34 C60 26 140 26 182 34 L182 46 C140 40 60 40 18 46 Z" fill="#2a2c31"/>
+              <path d="M22 53 C62 45 138 45 178 53" stroke="#3a3c43" stroke-width="3" fill="none"/>
+              <path d="M26 61 C64 55 136 55 174 61" stroke="#2f3137" stroke-width="2" fill="none"/>
+              <rect x="13" y="28" width="6" height="38" rx="2" fill="#24262b"/><rect x="181" y="28" width="6" height="38" rx="2" fill="#24262b"/>
+              <!-- suspension -->
+              <g stroke="#3a3c43" stroke-linecap="round">
+                <line x1="56" y1="96" x2="89" y2="104" stroke-width="2"/><line x1="56" y1="128" x2="88" y2="138" stroke-width="2"/>
+                <line x1="56" y1="112" x2="90" y2="152" stroke-width="1.2"/>
+                <line x1="144" y1="96" x2="111" y2="104" stroke-width="2"/><line x1="144" y1="128" x2="112" y2="138" stroke-width="2"/>
+                <line x1="144" y1="112" x2="110" y2="152" stroke-width="1.2"/>
+                <line x1="56" y1="446" x2="80" y2="440" stroke-width="2"/><line x1="56" y1="470" x2="80" y2="466" stroke-width="2"/>
+                <line x1="144" y1="446" x2="120" y2="440" stroke-width="2"/><line x1="144" y1="470" x2="120" y2="466" stroke-width="2"/>
+              </g>
+              <!-- nose and chassis -->
+              <path d="M94 30 L106 30 L114 172 L86 172 Z" fill="url(#bodyG)"/>
+              <path d="M86 172 L114 172 L120 242 L80 242 Z" fill="url(#bodyG)"/>
+              <!-- sidepods and engine cover (coke-bottle shape) -->
+              <path d="M80 240 L120 240 C150 246 162 262 162 282 L160 330 C156 362 140 392 126 424 L122 462 L78 462 L74 424 C60 392 44 362 40 330 L38 282 C38 262 50 246 80 240 Z" fill="url(#bodyG)" stroke="#2b2d32"/>
+              <path d="M42 279 L62 262" stroke="#0a0a0b" stroke-width="6" stroke-linecap="round"/>
+              <path d="M158 279 L138 262" stroke="#0a0a0b" stroke-width="6" stroke-linecap="round"/>
+              <path d="M54 300 C62 340 72 380 84 420" stroke="rgba(255,255,255,0.05)" stroke-width="6" fill="none"/>
+              <path d="M146 300 C138 340 128 380 116 420" stroke="rgba(255,255,255,0.05)" stroke-width="6" fill="none"/>
+              <path d="M92 268 L108 268 L105 470 L95 470 Z" fill="#2b2d33"/>
+              <line x1="100" y1="276" x2="100" y2="464" class="stripe" stroke-width="1.5"/>
+              <!-- mirrors -->
+              <line x1="80" y1="232" x2="86" y2="236" stroke="#3a3c43" stroke-width="1.5"/><line x1="120" y1="232" x2="114" y2="236" stroke="#3a3c43" stroke-width="1.5"/>
+              <rect x="68" y="227" width="13" height="6" rx="2" fill="#2a2c31"/><rect x="119" y="227" width="13" height="6" rx="2" fill="#2a2c31"/>
+              <!-- cockpit, halo and airbox -->
+              <ellipse cx="100" cy="232" rx="11" ry="20" fill="#060607"/>
+              <path d="M100 200 L100 214 M85 240 C85 214 115 214 115 240" stroke="#4a4c54" stroke-width="4" fill="none" stroke-linecap="round"/>
+              <ellipse cx="100" cy="262" rx="7" ry="5" fill="#0b0b0c"/>
+              <!-- tyres -->
+              <rect x="24" y="74" width="32" height="74" rx="8" fill="url(#tyreG)" stroke="#25262a"/>
+              <rect x="144" y="74" width="32" height="74" rx="8" fill="url(#tyreG)" stroke="#25262a"/>
+              <rect x="16" y="420" width="40" height="76" rx="9" fill="url(#tyreG)" stroke="#25262a"/>
+              <rect x="144" y="420" width="40" height="76" rx="9" fill="url(#tyreG)" stroke="#25262a"/>
+              <!-- diffuser and rear wing -->
+              <path d="M70 462 L130 462 L126 482 L74 482 Z" fill="#1b1c20"/>
+              <rect x="97" y="470" width="6" height="22" fill="#24262b"/>
+              <rect x="52" y="490" width="96" height="14" rx="3" fill="#2a2c31"/>
+              <rect x="54" y="507" width="92" height="8" rx="3" fill="#232529"/>
+              <rect x="46" y="484" width="6" height="36" rx="2" fill="#24262b"/><rect x="148" y="484" width="6" height="36" rx="2" fill="#24262b"/>
+            </svg>
+            <div class="tyre-col">
+              <div class="ring" id="rFR"><svg viewBox="0 0 80 80"><circle class="bg" cx="40" cy="40" r="33"/><circle class="fg" cx="40" cy="40" r="33"/></svg><div class="ring-text"><b>–</b><small>FR</small></div><span class="brake"></span></div>
+              <div class="ring" id="rRR"><svg viewBox="0 0 80 80"><circle class="bg" cx="40" cy="40" r="33"/><circle class="fg" cx="40" cy="40" r="33"/></svg><div class="ring-text"><b>–</b><small>RR</small></div><span class="brake"></span></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- speed trace -->
+        <article class="card trace-card" data-widget="speed">
+          <div class="card-head"><h2>Speed</h2>
+            <span class="meta"><i class="key" style="--c:var(--accent)"></i>This lap <i class="key dashed"></i><span id="traceCmp">Reference</span></span></div>
+          <canvas id="trace"></canvas>
+        </article>
+
+        <!-- lap timing -->
+        <article class="card lap-card" data-widget="lap">
+          <div class="card-head"><h2>Lap <span id="lapNo"></span></h2><span class="invalid" id="invalid">Invalid</span></div>
+          <div class="lap-time"><b id="cur">–:––.–––</b></div>
+          <div class="sectors">
+            <div class="sector" id="s1"><i></i><label>S1</label><b>–</b><small></small></div>
+            <div class="sector" id="s2"><i></i><label>S2</label><b>–</b><small></small></div>
+            <div class="sector" id="s3"><i></i><label>S3</label><b>–</b><small></small></div>
+          </div>
+          <p class="ers-lap" id="ersLap">ERS this lap: waiting for data</p>
+          <div class="progress"><label>Lap progress <span id="progTxt">–</span></label><div class="track"><div class="fill prog" id="prog"></div></div></div>
+          <div class="stats">
+            <div><label>Last</label><b id="last">–</b></div>
+            <div><label>Session best</label><b id="best">–</b></div>
+            <div><label id="refLabel">Reference</label><b id="refTime">–</b></div>
+          </div>
+        </article>
+        <!-- ===== widgets you can add in Edit mode (hidden until added) ===== -->
+        <article class="card" data-widget="inputs">
+          <div class="card-head"><h2>Inputs</h2>
+            <span class="meta"><i class="key" style="--c:var(--green)"></i>Throttle <i class="key" style="--c:var(--red)"></i>Brake <i class="key dashed"></i><span class="w-cmp">Reference</span></span></div>
+          <canvas class="w-canvas" id="wInputs"></canvas>
+        </article>
+        <article class="card" data-widget="gap">
+          <div class="card-head"><h2>Time gap <span class="w-who"></span></h2><span class="meta">green = ahead · red = behind</span></div>
+          <canvas class="w-canvas" id="wGap"></canvas>
+        </article>
+        <article class="card" data-widget="gears">
+          <div class="card-head"><h2>Gear map</h2><span class="meta" id="wGearsMeta">this lap</span></div>
+          <canvas class="w-canvas" id="wGears"></canvas>
+        </article>
+        <article class="card" data-widget="minisectors">
+          <div class="card-head"><h2>Mini-sectors</h2><span class="meta" id="wMiniNote"></span></div>
+          <canvas class="w-canvas" id="wMini"></canvas>
+        </article>
+        <article class="card" data-widget="bigdelta">
+          <div class="card-head"><h2>Delta</h2><span class="meta" id="wBigSub"></span></div>
+          <div class="bigdelta" id="wBig">–</div>
+        </article>
+        <article class="card" data-widget="nextcorner">
+          <div class="card-head"><h2>Next corner</h2></div>
+          <div class="nc"><b class="nc-turn" id="wNcTurn">–</b><div class="nc-line" id="wNcBrake"></div><div class="nc-line" id="wNcTarget"></div><p class="nc-tip" id="wNcTip"></p></div>
+        </article>
+        <article class="card" data-widget="drivers">
+          <div class="card-head"><h2>Drivers</h2><span class="meta" id="wDrvMeta"></span></div>
+          <div class="drv"><canvas class="w-canvas" id="wDrvMap"></canvas><ul class="drv-list" id="wDrvList"></ul></div>
+        </article>
+        <article class="card" data-widget="news">
+          <div class="card-head"><h2>F1 news</h2><span class="meta" id="wNewsMeta"></span></div>
+          <ul class="news" id="wNews"><li class="empty">Loading headlines…</li></ul>
+        </article>
+        <article class="card" data-widget="teamnews">
+          <div class="card-head"><h2 id="wTnTitle">Team news</h2><span class="meta" id="wTnMeta"></span></div>
+          <ul class="news" id="wTeamNews"><li class="empty">Loading headlines…</li></ul>
+        </article>
+        <article class="card team-card" data-widget="team">
+          <div class="tc" id="wTeam"><p class="empty">Loading your team…</p></div>
+        </article>
+        <article class="card" data-widget="laps">
+          <div class="card-head"><h2>Recent laps</h2></div>
+          <ul class="wlaps" id="wLaps"><li class="empty">Laps appear here as you finish them.</li></ul>
+        </article>
+      </div>
+      <!-- the widget gallery: pictures of the widgets that aren't on screen -->
+      <div class="w-gallery" id="wGallery" hidden>
+        <div class="w-gallery-head"><b>Widgets</b><small>Drag one onto the dashboard, or click to add it</small></div>
+        <div class="w-gallery-row" id="wGalleryRow"></div>
+      </div>
+      <!-- edit the layout: drag cards, add and remove widgets -->
+      <div class="w-bar">
+        <button class="w-btn" id="wReset" hidden>Reset</button>
+        <button class="w-btn" id="wAdd" hidden>+ Add widget</button>
+        <button class="w-btn primary" id="wDone" hidden>Done</button>
+      </div>
+    </section>
+
+    <!-- ============================ COMING SOON ============================ -->
+    <section class="tabpanel" id="tab-ghost">
+      <div class="ghost-grid">
+        <!-- big map: you vs the ghost -->
+        <article class="card gmap-card">
+          <div class="card-head"><h2>You vs <span id="gName">ghost</span></h2><span class="meta" id="gTitle">Choose a ghost to race</span></div>
+          <div class="map-wrap"><canvas id="ghostMap"></canvas></div>
+          <div class="legend">
+            <span><i class="dot"></i>You</span><span><i class="ring"></i>Ghost</span>
+            <span><i style="--c:var(--red)"></i>Your braking</span><span><i class="outline"></i>Ghost braking</span>
+          </div>
+        </article>
+
+        <div class="gside">
+          <!-- choose the ghost -->
+          <article class="card picker">
+            <div class="card-head"><h2>Ghost</h2><span class="meta" id="gStatus">Off</span></div>
+            <div class="segment" id="gType">
+              <button data-type="none" class="active">Off</button>
+              <button data-type="best">My best lap</button>
+              <button data-type="real">Real driver</button>
+            </div>
+            <div class="real-fields" id="realFields" hidden>
+              <label>Driver<select id="gDriver"><option value="ANT">ANT · Kimi Antonelli</option></select></label>
+              <label>Season<select id="gYear"><option>2026</option><option>2025</option><option>2024</option><option>2023</option></select></label>
+              <label>Session<select id="gSession">
+                <option value="Q">Qualifying</option><option value="R">Race</option><option value="S">Sprint</option>
+                <option value="SQ">Sprint quali</option><option value="FP1">Practice 1</option><option value="FP2">Practice 2</option><option value="FP3">Practice 3</option>
+              </select></label>
+              <button class="primary" id="gLoad">Load</button>
+            </div>
+            <div class="hint" id="driverHint"></div>
+          </article>
+
+          <!-- gap -->
+          <article class="card gap-card">
+            <div class="card-head"><h2>Gap to ghost</h2><span class="meta">at this point of the lap</span></div>
+            <div class="delta" id="gGap">–</div>
+            <div class="delta-sub" id="gGapSub">Negative = you're ahead</div>
+          </article>
+
+          <!-- coach -->
+          <article class="card coach-card">
+            <div class="card-head"><h2>Delta <span>· coach</span></h2>
+              <div class="coach-tools">
+                <button class="voice-btn" id="coachVoice" aria-pressed="false">Voice off</button>
+                <div class="mini-seg" id="coachMode"><button data-mode="detailed">Detailed</button><button data-mode="simple">Simple</button></div>
+              </div></div>
+            <ul class="coach" id="coach"><li class="empty">Messages appear here as you drive past each corner.</li></ul>
+          </article>
+        </div>
+
+        <!-- corner by corner -->
+        <article class="card gtable-card">
+          <div class="card-head"><h2>Corner by corner</h2><span class="meta">this lap · you / ghost</span></div>
+          <div class="table-wrap">
+            <table class="ctable">
+              <thead><tr><th>Corner</th><th>Brake point</th><th>Min speed</th><th>Gear</th><th>Time</th></tr></thead>
+              <tbody id="cornerRows"><tr class="empty"><td colspan="5">Drive a corner with a ghost loaded.</td></tr></tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section class="tabpanel" id="tab-briefing">
+      <!-- choose what to prepare for -->
+      <article class="card brief-bar">
+        <label>Track<select id="bTrack"></select></label>
+        <div class="bfield"><span>Race length</span>
+          <div class="segment seg5" id="bLength">
+            <button data-len="5">5 laps</button><button data-len="25" class="active">25%</button>
+            <button data-len="35">35%</button><button data-len="50">50%</button><button data-len="100">100%</button>
+          </div>
+        </div>
+        <label>Compare with<select id="bDriver"><option value="ANT">ANT · Kimi Antonelli</option></select></label>
+        <label>Season<select id="bYear"><option>2026</option><option>2025</option><option>2024</option><option>2023</option></select></label>
+        <button class="primary" id="bGhost">Race this ghost</button>
+      </article>
+      <div class="brief-status" id="bStatus">Choose a track to get your briefing.</div>
+
+      <div id="bGrid" hidden>
+        <nav class="segment subnav" id="bViews">
+          <button data-view="overview" class="active">Overview</button><button data-view="setup">Setup</button>
+          <button data-view="strategy">Strategy</button><button data-view="corners">Corners</button>
+        </nav>
+
+        <!-- overview: the track and a short plan -->
+        <div class="bview active" data-view="overview">
+          <div class="b-overview">
+            <article class="card b-track">
+              <div class="card-head"><h2 id="bTrackName">Track</h2><span class="meta" id="bSource"></span></div>
+              <div class="b-map"><canvas id="bMap"></canvas></div>
+              <div class="legend"><span><i style="--c:var(--green)"></i>Full throttle</span><span><i style="--c:var(--yellow)"></i>Lift</span><span><i style="--c:var(--red)"></i>Braking</span></div>
+              <div class="b-stats" id="bStats"></div>
+              <div class="b-history" id="bHistory"></div>
+            </article>
+            <article class="card b-plan">
+              <div class="card-head"><h2>Your plan</h2><span class="meta" id="bPlanMeta"></span></div>
+              <div class="plan-block"><h4>Strategy</h4><div id="bPlanStrategy"></div>
+                <button class="link" data-go="strategy">All strategy options →</button></div>
+              <div class="plan-block"><h4>Key setup</h4><div class="keyset" id="bKeySetup"></div>
+                <button class="link" data-go="setup">Full setup and why →</button></div>
+              <div class="plan-block"><h4>Focus on</h4><ul class="practise" id="bFocus"></ul>
+                <button class="link" data-go="corners">Corner by corner →</button></div>
+            </article>
+          </div>
+        </div>
+
+        <!-- setup -->
+        <div class="bview" data-view="setup">
+          <article class="card b-setup">
+            <div class="card-head"><h2>Setup</h2><span class="meta" id="bLevel"></span></div>
+            <div class="setup" id="bSetup"></div>
+            <div class="b-sources" id="bSources"></div>
+          </article>
+        </div>
+
+        <!-- strategy -->
+        <div class="bview" data-view="strategy">
+          <div class="b-two">
+            <article class="card b-strategy">
+              <div class="card-head"><h2>Strategy</h2><span class="meta" id="bLaps"></span></div>
+              <div id="bPlans"></div>
+              <ul class="tips" id="bTips"></ul>
+            </article>
+            <article class="card b-ers">
+              <div class="card-head"><h2>2026 cars · ERS</h2><span class="meta">boost</span></div>
+              <ul class="tips" id="bErs"></ul>
+            </article>
+          </div>
+        </div>
+
+        <!-- corners -->
+        <div class="bview" data-view="corners">
+          <div class="b-two">
+            <article class="card b-corners">
+              <div class="card-head"><h2>Corner by corner</h2><span class="meta" id="bCornerTitle"></span></div>
+              <div class="table-wrap"><table class="ctable" id="bCorners"></table></div>
+              <div class="b-split" id="bSplit"></div>
+            </article>
+            <article class="card b-practise">
+              <div class="card-head"><h2>What to practise</h2><span class="meta">from your laps here</span></div>
+              <ul class="practise" id="bPractise"></ul>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="tabpanel" id="tab-session">
+      <!-- choose a recording -->
+      <article class="card brief-bar">
+        <label>Recording<select id="sFile"></select></label>
+        <label>Start from<select id="sFromLap"></select></label>
+        <div class="s-actions">
+          <button class="w-btn" id="sRefresh">Refresh</button>
+          <button class="w-btn" id="sStop" hidden>Stop replay</button>
+          <button class="primary" id="sReplay" title="Play this recording on the Live tab">Replay</button>
+        </div>
+      </article>
+      <div class="brief-status" id="sStatus">Loading your sessions…</div>
+
+      <div id="sGrid" hidden>
+        <div class="s-kpis" id="sKpis"></div>
+
+        <div class="b-two">
+          <article class="card">
+            <div class="card-head"><h2>Lap times</h2><span class="meta">every complete lap</span></div>
+            <div class="s-chart"><canvas id="sChart"></canvas></div>
+            <div class="legend"><span><i style="--c:var(--purple)"></i>Best</span><span><i style="--c:var(--accent)"></i>Valid</span><span><i style="--c:var(--red)"></i>Invalid</span><span><i style="--c:var(--muted)"></i>Average</span></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>Where the time is</h2><span class="meta">average vs your best, per corner</span></div>
+            <ul class="s-corners" id="sCorners"></ul>
+          </article>
+        </div>
+
+        <article class="card s-laps">
+          <div class="card-head"><h2>Laps</h2><span class="meta">best sectors in purple</span></div>
+          <div class="table-wrap"><table class="ctable" id="sLaps"></table></div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- ================================ APEX ================================ -->
+  <aside class="apex" id="apex">
+    <div class="apex-head">
+      <div><h2>Apex</h2><small>The game, your driving, real F1</small></div>
+      <button class="apex-close" id="apexClose" aria-label="Close">×</button>
+    </div>
+    <ul class="apex-msgs" id="apexMsgs">
+      <li class="bot">Hi, I'm Apex. Ask me what a setup term means, how your session is going, or about real F1 results. Start a message with "remember" and I'll keep it for next time.</li>
+    </ul>
+    <div class="apex-chips" id="apexChips">
+      <button>What does on-throttle diff do?</button>
+      <button>Where am I losing the most time?</button>
+      <button>Who was on pole at Miami in 2026?</button>
+    </div>
+    <form class="apex-form" id="apexForm">
+      <input id="apexInput" placeholder="Ask, or start with &quot;remember&quot; to save a note" autocomplete="off" maxlength="500">
+      <button class="primary">Ask</button>
+    </form>
+  </aside>
+
+  <!-- race start: the five red lights, in step with the game -->
+  <div class="lights" id="lights" hidden><div class="lights-row"><i></i><i></i><i></i><i></i><i></i></div><b id="lightsText"></b></div>
+  <script src="app.js?v=29"></script>
+  <script src="widgets.js?v=6"></script>
+</body>
+</html>

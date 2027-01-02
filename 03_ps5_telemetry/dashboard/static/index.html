@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=29">
+  <link rel="stylesheet" href="style.css?v=31">
 </head>
 <body>
   <header class="topbar">
@@ -219,7 +219,7 @@
           <canvas class="w-canvas" id="wGap"></canvas>
         </article>
         <article class="card" data-widget="gears">
-          <div class="card-head"><h2>Gear map</h2><span class="meta">this lap</span></div>
+          <div class="card-head"><h2>Gear map</h2><span class="meta" id="wGearsMeta">this lap</span></div>
           <canvas class="w-canvas" id="wGears"></canvas>
         </article>
         <article class="card" data-widget="minisectors">
@@ -237,6 +237,17 @@
         <article class="card" data-widget="drivers">
           <div class="card-head"><h2>Drivers</h2><span class="meta" id="wDrvMeta"></span></div>
           <div class="drv"><canvas class="w-canvas" id="wDrvMap"></canvas><ul class="drv-list" id="wDrvList"></ul></div>
+        </article>
+        <article class="card" data-widget="news">
+          <div class="card-head"><h2>F1 news</h2><span class="meta" id="wNewsMeta"></span></div>
+          <ul class="news" id="wNews"><li class="empty">Loading headlines…</li></ul>
+        </article>
+        <article class="card" data-widget="teamnews">
+          <div class="card-head"><h2 id="wTnTitle">Team news</h2><span class="meta" id="wTnMeta"></span></div>
+          <ul class="news" id="wTeamNews"><li class="empty">Loading headlines…</li></ul>
+        </article>
+        <article class="card team-card" data-widget="team">
+          <div class="tc" id="wTeam"><p class="empty">Loading your team…</p></div>
         </article>
         <article class="card" data-widget="laps">
           <div class="card-head"><h2>Recent laps</h2></div>
@@ -462,7 +473,7 @@
 
   <!-- race start: the five red lights, in step with the game -->
   <div class="lights" id="lights" hidden><div class="lights-row"><i></i><i></i><i></i><i></i><i></i></div><b id="lightsText"></b></div>
-  <script src="app.js?v=28"></script>
-  <script src="widgets.js?v=5"></script>
+  <script src="app.js?v=30"></script>
+  <script src="widgets.js?v=7"></script>
 </body>
 </html>

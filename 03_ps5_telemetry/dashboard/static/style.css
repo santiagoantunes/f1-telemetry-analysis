@@ -443,6 +443,36 @@ body.w-gallery-open .w-bar { bottom: 306px; }
 .wlaps li:first-child { border-top: 0; } .wlaps li b { font-size: 18px; font-weight: 500; color: var(--text); }
 .wlaps li small { font-size: 12px; } .wlaps li.best b, .wlaps li.best small { color: var(--purple); } .wlaps li.bad b { color: var(--faint); text-decoration: line-through; }
 .wlaps li.empty { display: block; border: 0; }
+/* news widgets: headlines with links */
+.news { list-style: none; flex: 1; min-height: 0; overflow-y: auto; margin: 0 -6px; padding: 0; }
+.news li { border-top: 1px solid var(--edge); } .news li:first-child { border-top: 0; }
+.news a { display: block; padding: 9px 6px; border-radius: 8px; color: var(--text); text-decoration: none; }
+.news a:hover { background: #18181b; }
+.news b { display: block; font-size: 13px; font-weight: 500; line-height: 1.4; }
+.news li.pic a { display: grid; grid-template-columns: 96px 1fr; gap: 12px; align-items: center; }
+.news img { width: 96px; height: 60px; border-radius: 8px; object-fit: cover; background: #202024; }
+/* Medium and Large: the newest story with a photo gets a big one */
+.live-grid > .w-M .news li.pic.lead a, .live-grid > .w-L .news li.pic.lead a { grid-template-columns: 1fr; }
+.live-grid > .w-M .news li.pic.lead img, .live-grid > .w-L .news li.pic.lead img { width: 100%; height: 150px; }
+.live-grid > .w-L .news li.pic.lead img { height: 220px; }
+.news small { font-size: 11px; color: var(--muted); }
+.news li.empty { border: 0; padding: 9px 6px; font-size: 13px; color: var(--muted); }
+/* My team: team colour, drivers, championship, next race (names and colours only, no logos) */
+.tc { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px; }
+.tc-head { border-left: 4px solid var(--tc); padding-left: 12px; }
+.tc-head h2 { font-size: 24px; font-weight: 600; letter-spacing: -0.4px; }
+.tc-head p { font-size: 13px; color: var(--muted); margin-top: 3px; }
+.tc-drivers { display: grid; gap: 8px; }
+.tc-driver { display: grid; grid-template-columns: 52px 1fr auto; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: #18181b; }
+.tc-driver > div > span { display: block; font-size: 15px; font-weight: 600; } .tc-driver small { font-size: 12px; color: var(--muted); }
+.tc-driver > b { font-size: 28px; font-weight: 700; color: var(--tc); font-variant-numeric: tabular-nums; }
+.tc-face { position: relative; width: 52px; height: 52px; border-radius: 50%; border: 2px solid var(--tc); background: #26262b; overflow: hidden;
+  display: grid; place-items: center; }
+.tc-face span { font-size: 17px; font-weight: 700; color: var(--tc); }
+.tc-face img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: top; background: #26262b; }
+.tc-next { margin-top: auto; font-size: 13px; color: var(--muted); } .tc-next b { color: var(--text); font-weight: 600; }
+.tc .empty { font-size: 13px; color: var(--muted); line-height: 1.5; }
+.live-grid > .team-card.w-M .tc-drivers { grid-template-columns: 1fr 1fr; }
 
 .soon { max-width: 560px; margin: 80px auto; padding: 48px; text-align: center; }
 .soon small { font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--accent); }

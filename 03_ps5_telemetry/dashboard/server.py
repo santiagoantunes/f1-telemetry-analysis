@@ -33,6 +33,7 @@ import recorder                                       # noqa: E402
 import briefing                                       # noqa: E402  (setup + strategy knowledge)
 import apex                                           # noqa: E402  (Apex: questions and answers)
 import voice                                          # noqa: E402  (Delta's neural voice, Piper)
+import news                                           # noqa: E402  (fan widgets: F1 news, your team)
 
 HTTP_PORT = 8000
 SEND_RATE = 30                                        # updates per second sent to the browser
@@ -108,6 +109,7 @@ class Reference:
                 'speed': np.round(col['speed'][every], 1).tolist(),
                 'throttle': np.round(col['throttle'][every], 2).tolist(),    # for the Inputs and Next corner widgets
                 'brake': np.round(col['brake'][every], 2).tolist(),
+                'gear': np.rint(np.interp(grid[every], lap['lap_distance'], lap['gear'])).astype(int).tolist(),   # Gear map widget
                 'sectors': sectors, 'sector_d': sector_d,
                 'corners': [{'n': k + 1, 'label': label, 'd': float(c), 'x': float(np.interp(c, grid, col['x'])),
                              'y': float(-np.interp(c, grid, col['z']))}
@@ -722,6 +724,11 @@ class Handler(SimpleHTTPRequestHandler):
                 game = {'seconds_ago': round(time.time() - LAST_PACKET['t'], 1), 'from': LAST_PACKET['from'],
                         'format': LAST_PACKET['format']}
             return self.send_json({'mode': MODE, 'replay': REPLAY, 'ip': lan_ip(), 'port': recorder.PORT, 'game': game, 'boot': BOOT})
+        if self.path.startswith('/api/news'):                             # ?team=Ferrari for one team's headlines
+            team = parse_qs(urlparse(self.path).query).get('team', [None])[0]
+            return self.send_json(news.news(team))
+        if self.path.startswith('/api/team'):
+            return self.send_json(news.team_card(parse_qs(urlparse(self.path).query).get('name', [''])[0]))
         if self.path.startswith('/api/replay/stop'):
             stop_replay()
             return self.send_json({'ok': True})
@@ -839,7 +846,7 @@ def watch_code():
     Restart by itself when a Python file changes (after an update), so the page never talks to old code.
     The page's files (static/) don't need it: they're read fresh on every load.
     """
-    files = [os.path.join(HERE, f) for f in ('server.py', 'voice.py', 'apex.py', 'briefing.py')] + \
+    files = [os.path.join(HERE, f) for f in ('server.py', 'voice.py', 'apex.py', 'briefing.py', 'news.py')] + \
             [os.path.join(PROJECT, f) for f in ('recorder.py', 'ps5_analysis.py')]
     stamp = lambda: [os.path.getmtime(f) if os.path.exists(f) else 0 for f in files]
     before = stamp()

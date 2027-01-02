@@ -46,7 +46,9 @@ const TEAMS = [                    // official 2026 team colours, as FastF1 repo
   { name: 'Cadillac', color: '#909090', drivers: 'PER · BOT' },
 ];
 
+let myTeam = 'Default';             // the team colour you picked = your team (for the team widgets)
 function setTheme(team) {
+  myTeam = team.name;
   document.documentElement.style.setProperty('--accent', team.color);
   C.accent = team.color;
   try { localStorage.setItem('theme', team.name); } catch (e) { /* private mode: don't remember */ }
@@ -202,7 +204,7 @@ function showLights(n) {
 }
 
 // back to an empty screen (a replay stopped, or the mode changed) without reloading the page
-const liveBlank = [...document.querySelectorAll('#tab-live .live-grid .card *, #track, #session')].map((el) =>
+const liveBlank = [...document.querySelectorAll('#tab-live .live-grid .card:not([data-widget="news"], [data-widget="teamnews"], [data-widget="team"]) *, #track, #session')].map((el) =>
   [el, el.children.length ? null : el.textContent, el.className, el.getAttribute('style')]);
 function resetLive() {
   liveBlank.forEach(([el, text, cls, style]) => {
@@ -567,6 +569,7 @@ function buildStaticLayer(m, w, h, dpr) {
 
 function drawMap(m) {
   const { ctx, w, h, dpr } = fit(m.canvas);
+  if (w < 2 || h < 2) return;                        // not on screen (e.g. the Track map widget was removed)
   // without a reference lap the track comes from this lap's path, so keep rebuilding it
   if (!m.layer || !(ref && ref.available)) m.layer = buildStaticLayer(m, w, h, dpr);
   if (!m.layer) {
@@ -867,6 +870,9 @@ function coach(r) {
 //  - AFTER it: how it went. A warning for the next corner always wins over a review of the last one.
 // Uses the browser's built-in speech (Web Speech API) and the most natural English voice on the Mac.
 let voiceOn = false;           // off on every page load: browsers only let a page talk after a click anyway
+// Piper (the neural voice) answers from the server? Declared up here: pickVoice below reads it straight away,
+// and Safari has its voices ready at once (this was "Cannot access 'neural' before initialization" in Safari)
+let neural = false, sayId = 0;
 const canSpeak = 'speechSynthesis' in window;
 let voice = null, cueTalking = false;
 const lastThrough = {};        // corner label -> your last result there against this ghost
@@ -984,7 +990,6 @@ function prefetch(text) {
 }
 
 // Piper (neural voice, on this Mac) when the server has it, otherwise the Mac's built-in voice
-let neural = false, sayId = 0;
 const voiceAudio = new Audio();                      // one player, reused: Safari only unlocks sound per player
 const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 async function checkNeural() {
@@ -1440,16 +1445,26 @@ $('bGhost').addEventListener('click', () => {
 window.addEventListener('resize', () => { if ($('tab-briefing').classList.contains('active')) drawBriefMap(); });
 
 // ---------------------------------------------------------------- draw loop
+// an error in one drawing mustn't stop the others (or the loop): it goes to the log once
+const reported = new Set();
+function safely(fn) {
+  try { fn(); } catch (e) {
+    const msg = `${e.message} in ${fn.name || 'a drawing'}`;
+    if (!reported.has(msg)) { reported.add(msg); try { navigator.sendBeacon('/api/log', msg + ' | ' + (e.stack || '').split('\n')[1]); } catch (x) { /* ignore */ } }
+  }
+}
 function frame() {
   if (dirty) {
-    if (sample) updateText(sample);
+    dirty = false;
+    if (sample) safely(() => updateText(sample));
     if ($('tab-live').classList.contains('active')) {
-      drawGauge(sample); drawMap(maps.live); drawTrace(); drawDeltaChart();
-      if (typeof drawWidgets === 'function') drawWidgets();                      // widgets.js
+      safely(function gauge() { drawGauge(sample); });
+      safely(function map() { drawMap(maps.live); });
+      safely(drawTrace); safely(drawDeltaChart);
+      if (typeof drawWidgets === 'function') safely(drawWidgets);                // widgets.js
     }
-    if ($('tab-ghost').classList.contains('active')) { if (sample) updateGhostGap(sample); drawMap(maps.ghost); }
+    if ($('tab-ghost').classList.contains('active')) { if (sample) safely(() => updateGhostGap(sample)); safely(function ghostMap() { drawMap(maps.ghost); }); }
   }
-  dirty = false;
   requestAnimationFrame(frame);                      // redraws only when something changed
 }
 

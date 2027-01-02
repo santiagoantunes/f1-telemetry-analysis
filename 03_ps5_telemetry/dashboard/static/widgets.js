@@ -17,6 +17,9 @@ const WIDGETS = [
   { id: 'bigdelta', name: 'Big delta', desc: 'Just the gap, big enough to read at a glance', sizes: ['S', 'M'] },
   { id: 'nextcorner', name: 'Next corner', desc: 'The next turn, where to brake, the apex speed to aim for and last lap\'s tip', sizes: ['S'] },
   { id: 'drivers', name: 'Drivers', desc: 'Every car on the map, and who is just ahead and behind you', sizes: ['M', 'L'] },
+  { id: 'news', name: 'F1 news', desc: 'The latest headlines from Formula 1, Autosport and Motorsport.com, with links', sizes: ['M', 'L'] },
+  { id: 'teamnews', name: 'Team news', desc: 'Headlines about your team (pick it with the colour button at the top right)', sizes: ['S', 'M', 'L'] },
+  { id: 'team', name: 'My team', desc: 'Your team\'s drivers, championship position and the next race', sizes: ['S', 'M'] },
   { id: 'laps', name: 'Recent laps', desc: 'Your last laps, with your best in purple', sizes: ['S'] },
 ];
 const DEFAULT_LAYOUT = ['gauge', 'map', 'delta', 'tyres', 'speed', 'lap'];
@@ -376,22 +379,58 @@ function drawGap() {
 }
 
 const GEAR_COLORS = ['#5aa9e6', '#38d6f5', '#3ccf7c', '#a3d35a', '#e8c547', '#f0913a', '#ef4b4b', '#a970ff'];   // gears 1-8
+// the best lap's gears as a wide band, this lap's gears as a thin line inside it,
+// and at each corner where they differ: your gear / the best lap's gear
+const gearColor = (g) => GEAR_COLORS[Math.min(8, Math.max(1, g || 1)) - 1];
 function drawGears() {
   const { ctx, w, h } = fit($('wGears'));
   const fitT = trackFit(w, h - 22, 16);
   if (!fitT) return emptyNote(ctx, w, h, 'The map appears when data arrives');
   const { pts, P } = fitT;
+  const best = ref && ref.available && ref.gear ? ref.gear : null;
+  $('wGearsMeta').textContent = best ? 'wide = best · thin = this lap' : 'this lap';
+  $('wGearsMeta').title = best ? 'Labels like "T5 3 vs 2": your gear in that corner vs your best lap\'s' : '';
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#232327'; ctx.lineWidth = 9;
+  ctx.strokeStyle = '#232327'; ctx.lineWidth = best ? 11 : 9;
   ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo(...P(p[0], p[1])) : ctx.moveTo(...P(p[0], p[1])))); ctx.stroke();
-  ctx.lineWidth = 4;
+  if (best) {
+    ctx.globalAlpha = 0.45; ctx.lineWidth = 11; ctx.lineCap = 'butt';   // butt ends: no darker blobs where pieces meet
+    let k = 1;
+    while (k < pts.length) {                          // one path per gear
+      const g = best[k];
+      ctx.strokeStyle = gearColor(g);
+      ctx.beginPath(); ctx.moveTo(...P(pts[k - 1][0], pts[k - 1][1]));
+      while (k < pts.length && best[k] === g) { ctx.lineTo(...P(pts[k][0], pts[k][1])); k++; }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1; ctx.lineCap = 'round';
+  }
+  if (best && trail.length > 1) {                   // a dark edge so this lap's line stands out on the band
+    ctx.strokeStyle = '#0a0a0b'; ctx.lineWidth = 6.5;
+    ctx.beginPath(); trail.forEach((p, i) => (i ? ctx.lineTo(...P(p.x, p.y)) : ctx.moveTo(...P(p.x, p.y)))); ctx.stroke();
+  }
+  ctx.lineWidth = best ? 3.5 : 4;
   let i = 1;
   while (i < trail.length) {                          // one path per gear
     const g = trail[i].g;
-    ctx.strokeStyle = GEAR_COLORS[Math.min(8, Math.max(1, g || 1)) - 1];
+    ctx.strokeStyle = gearColor(g);
     ctx.beginPath(); ctx.moveTo(...P(trail[i - 1].x, trail[i - 1].y));
     while (i < trail.length && trail[i].g === g) { ctx.lineTo(...P(trail[i].x, trail[i].y)); i++; }
     ctx.stroke();
+  }
+  if (best && trace.length) {                        // corners you've passed this lap in a different gear
+    const done = trace[trace.length - 1].d;
+    ctx.font = '600 11px Inter, sans-serif'; ctx.textAlign = 'center';
+    ref.corners.forEach((c) => {
+      if (c.d > done) return;
+      const mine = trace.reduce((a, p) => (Math.abs(p.d - c.d) < Math.abs(a.d - c.d) ? p : a), trace[0]);
+      const theirs = best[Math.min(best.length - 1, Math.round(c.d / 5))];
+      if (Math.abs(mine.d - c.d) > 20 || !mine.g || mine.g === theirs) return;
+      const [a, b] = P(c.x, c.y), label = `${c.label} ${mine.g} vs ${theirs}`, tw = ctx.measureText(label).width + 10;
+      ctx.fillStyle = 'rgba(10, 10, 11, 0.85)'; ctx.beginPath(); ctx.rect(a - tw / 2, b - 24, tw, 16); ctx.fill();
+      ctx.fillStyle = mine.g > theirs ? '#f0913a' : '#5aa9e6';
+      ctx.fillText(label, a, b - 12);
+    });
   }
   const sz = 14, gapX = 6, total = 8 * sz + 7 * gapX;   // legend: 1-8
   ctx.font = '600 9px Inter, sans-serif'; ctx.textAlign = 'center';
@@ -453,6 +492,78 @@ function drawDrivers() {
               `<span class="c">${c.me ? 'You' : c.code.replace(/[<>&"]/g, '')}</span>${right}</li>`);
   }
   setList(rows.join(''));
+}
+
+// ---------------------------------------------------------------- fan widgets (news and your team, from the web)
+const fan = { news: { t: 0 }, teamnews: { t: 0, team: null }, team: { t: 0, team: null } };
+const FAN_EVERY = { news: 10 * 60000, teamnews: 10 * 60000, team: 60 * 60000 };   // the server fetches less often
+const ago = (iso) => {
+  if (!iso) return '';
+  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  return m < 60 ? `${Math.max(1, m)} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+};
+function fanTick() {                                  // fetch what's on screen and old, or for a new team
+  Object.keys(fan).forEach((id) => {
+    const f = fan[id];
+    if (!wVisible(id) || f.busy) return;
+    const teamChanged = id !== 'news' && f.team !== myTeam;
+    if (!teamChanged && Date.now() - f.t < FAN_EVERY[id]) return;
+    f.busy = true; f.team = myTeam;
+    const url = id === 'news' ? '/api/news' : id === 'teamnews' ? `/api/news?team=${encodeURIComponent(myTeam)}` : `/api/team?name=${encodeURIComponent(myTeam)}`;
+    if (id !== 'news' && myTeam === 'Default') { f.busy = false; f.t = Date.now(); return renderFan(id, null); }
+    fetch(url).then((r) => r.json()).then((data) => { if (f.team === myTeam) renderFan(id, data); f.t = Date.now(); })
+      .catch(() => { f.t = Date.now() - FAN_EVERY[id] + 60000; renderFan(id, { error: 'Couldn\'t reach the internet. Trying again in a minute.' }); })
+      .finally(() => { f.busy = false; });
+  });
+}
+setInterval(fanTick, 60000);
+const safeLink = (u) => (/^https?:\/\//.test(u) ? esc(u) : '#');
+function newsList(data, empty) {
+  if (!data || data.error) return `<li class="empty">${esc(data ? data.error : empty)}</li>`;
+  if (!data.items.length) return `<li class="empty">${esc(empty)}</li>`;
+  // the article's photo when it has one (a photo that fails to load just disappears)
+  let lead = false;                                   // the first story with a photo gets a big one (Medium and Large)
+  return data.items.map((it) => {
+    const pic = it.image && /^https:\/\//.test(it.image)
+      ? `<img src="${esc(it.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.closest('li').classList.remove('pic'); this.remove()">` : '';
+    const cls = pic ? (lead ? 'pic' : (lead = true, 'pic lead')) : '';
+    return `<li class="${cls}"><a href="${safeLink(it.link)}" target="_blank" rel="noopener noreferrer">${pic}` +
+      `<div><b>${esc(it.title)}</b><small>${esc(it.source)}${it.time ? ' · ' + ago(it.time) : ''}</small></div></a></li>`;
+  }).join('');
+}
+function renderFan(id, data) {
+  const team = TEAMS.find((t) => t.name === myTeam);
+  if (id === 'news') {
+    $('wNews').innerHTML = newsList(data, 'No headlines right now.');
+    $('wNewsMeta').textContent = data && data.items ? 'updates every 30 min' : '';
+  } else if (id === 'teamnews') {
+    $('wTnTitle').textContent = myTeam === 'Default' ? 'Team news' : `${myTeam} news`;
+    $('wTeamNews').innerHTML = myTeam === 'Default' ? '<li class="empty">Pick your team with the colour button at the top right.</li>'
+      : newsList(data, `No ${myTeam} headlines in the latest news.`);
+    $('wTnMeta').textContent = '';
+  } else {
+    const box = $('wTeam');
+    box.style.setProperty('--tc', team ? team.color : C.accent);
+    if (myTeam === 'Default' || !data || data.error) {
+      box.innerHTML = `<p class="empty">${esc(myTeam === 'Default' ? 'Pick your team with the colour button at the top right.' : data ? data.error : '')}</p>`;
+      return;
+    }
+    const season = data.season ? `${data.season}${data.final ? ' final' : ''}` : '';
+    const standing = data.position ? `P${data.position} in the ${season} constructors' championship · ${data.points} pts` : 'Championship standings unavailable';
+    // headshot in a ring of the team colour; without one (or if it doesn't load) the car number shows there
+    const drivers = (data.drivers || []).map((d) => {
+      const photo = d.photo && /^https:\/\//.test(d.photo) ? `<img src="${esc(d.photo)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
+      return `<div class="tc-driver"><div class="tc-face"><span>${d.number ?? ''}</span>${photo}</div>` +
+        `<div><span>${esc(d.name)}</span><small>P${d.position} · ${d.points} pts${d.wins ? ` · ${d.wins} win${d.wins > 1 ? 's' : ''}` : ''}</small></div>` +
+        `<b>${d.number ?? ''}</b></div>`;
+    }).join('');
+    let next = '';
+    if (data.next_race) {
+      const days = Math.ceil((Date.parse(data.next_race.date) - Date.now()) / 86400000);
+      next = `<p class="tc-next">Next race: <b>${esc(data.next_race.name)}</b> · ${days <= 0 ? 'this weekend' : days === 1 ? 'tomorrow' : `in ${days} days`}</p>`;
+    }
+    box.innerHTML = `<div class="tc-head"><h2>${esc(myTeam)}</h2><p>${esc(standing)}</p></div><div class="tc-drivers">${drivers}</div>${next}`;
+  }
 }
 
 const MINI = 24;
@@ -540,12 +651,13 @@ function renderRecentLaps() {
 }
 
 // called by app.js's draw loop while the Live tab is open
-function drawWidgets() {
-  if (wVisible('inputs')) drawInputs();
-  if (wVisible('gap')) drawGap();
-  if (wVisible('gears')) drawGears();
-  if (wVisible('minisectors')) drawMinisectors();
-  if (wVisible('bigdelta')) updateBigDelta();
-  if (wVisible('nextcorner')) updateNextCorner();
-  if (wVisible('drivers')) drawDrivers();
+function drawWidgets() {                             // each one on its own: an error in one doesn't stop the rest
+  if (wVisible('inputs')) safely(drawInputs);
+  if (wVisible('gap')) safely(drawGap);
+  if (wVisible('gears')) safely(drawGears);
+  if (wVisible('minisectors')) safely(drawMinisectors);
+  if (wVisible('bigdelta')) safely(updateBigDelta);
+  if (wVisible('nextcorner')) safely(updateNextCorner);
+  if (wVisible('drivers')) safely(drawDrivers);
+  safely(fanTick);
 }
